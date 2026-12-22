@@ -182,6 +182,7 @@ usage_boost = 0.5         # score x (1 + usage_boost*log1p(successful calls)), a
 usage_window_days = 30    # calls counted for usage ranking and `pin top` (0 = whole log)
 peer_event_dirs = []      # other machines' mirrored event dirs: `doctor` compares their version/build
 serve_skills = true       # offer skills to clients that support them (see Skills over MCP)
+generate_skills = false   # also generate one skill per server
 skill_dirs = []           # folders of your own skills, <dir>/<name>/SKILL.md (relative to this file)
 
 [aliases]                 # search vocabulary: a query word (or phrase) also matches its expansion
@@ -199,7 +200,7 @@ env = { GITHUB_PERSONAL_ACCESS_TOKEN = "${GITHUB_TOKEN}" }
 # dynamic_tools = true   (tool set changes at runtime: re-list after every call)
 # validate_arguments = false   (default true: check call_tool arguments against the cached schema first)
 # read_cache_seconds = 10      (default 0 = off: reuse results of identical read-only calls this long)
-# skill = false                (default true: serve a generated skill for this server)
+# skill = true                 (generated skill for this server; default: settings.generate_skills)
 
 [servers.team-tools]
 description = "Internal team tools: deployments, feature flags, on-call schedule"
@@ -396,18 +397,22 @@ The gateway serves [Agent Skills](https://agentskills.io/) through the MCP
 
 | skills | URI | where they come from |
 |---|---|---|
-| generated | `skill://switchboard/<server>/SKILL.md` | one per server: its description, how to reach it through the meta-tools, cached usage notes and tool list |
+| generated (off by default) | `skill://switchboard/<server>/SKILL.md` | one per server: its description, how to reach it through the meta-tools, cached usage notes and tool list |
 | your own | `skill://switchboard-local/<name>/…` | every `<dir>/<name>/SKILL.md` below a `settings.skill_dirs` folder, with all files next to it |
 | upstream | `skill://<server>/…` | skills a server publishes itself; cached when it is indexed, files are read from it (starting it if needed) |
 
 ```toml
 [settings]
 skill_dirs = ["~/agent-skills"]   # relative paths start at the config file's folder
+# generate_skills = true          # one generated skill per server
 # serve_skills = false            # turns all skills off
 
 [servers.github]
-skill = false                     # hides only the generated skill; the server's own skills stay
+skill = true                      # a generated skill for this server only (false: never)
 ```
+
+Generated skills are off by default: a client lists every skill's name and description up front (about
+120 tokens per server), and they mostly repeat what the server directory and `describe_tools` already say.
 
 - Skills that break the [format](https://agentskills.io/specification) or the extension's limits
   (512 files, 16 MiB per skill) are left out, with the reason in `logs/gateway.log`. The folder name

@@ -2,7 +2,7 @@
 
 Three kinds of skills, all built from local state only (no upstream is started to list them):
 
-* **synthesized** - one skill per configured upstream, ``skill://switchboard/<name>/SKILL.md``,
+* **synthesized** - (off by default, ``generate_skills``) one skill per configured upstream, ``skill://switchboard/<name>/SKILL.md``,
   generated from the config and the cached catalog (description, usage notes, tool summaries
   and how to reach the server through the switchboard meta-tools);
 * **local** - every sub-folder of a ``settings.skill_dirs`` entry that holds a ``SKILL.md``,
@@ -595,7 +595,8 @@ def build_index(config: Config, catalog: Catalog, local: LocalSkills) -> SkillIn
     if not config.settings.serve_skills:
         return index
     specs = config.enabled_servers()
-    synthesized = [spec for spec in specs if spec.skill]
+    default = config.settings.generate_skills
+    synthesized = [spec for spec in specs if (default if spec.skill is None else spec.skill)]
     names = _synthesized_names(synthesized)
     for spec in synthesized:
         try:

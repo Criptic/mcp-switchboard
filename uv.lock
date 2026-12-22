@@ -339,7 +339,7 @@ wheels = [
 
 [[package]]
 name = "mcp-switchboard-gateway"
-version = "0.5.0"
+version = "0.5.1"
 source = { editable = "." }
 dependencies = [
     { name = "anyio" },

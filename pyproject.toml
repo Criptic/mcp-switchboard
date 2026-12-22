@@ -1,6 +1,6 @@
 [project]
 name = "mcp-switchboard-gateway"
-version = "0.5.0"
+version = "0.5.1"
 description = "Lazy-loading MCP gateway: agents see a tiny directory of your MCP servers and only start the ones they actually use."
 readme = "README.md"
 requires-python = ">=3.12"

@@ -82,9 +82,8 @@ def table(fake_server_cmd: FakeServerCmd, marker: Path) -> Callable[..., dict[st
 
 
 def write_config(tmp_path: Path, servers: dict[str, Any], settings: dict[str, Any] | None = None) -> Config:
-    data: dict[str, Any] = {}
-    if settings:
-        data["settings"] = settings
+    """Generated skills are on here (most tests use them); ``test_generated_skills_are_opt_in`` covers the default."""
+    data: dict[str, Any] = {"settings": {"generate_skills": True, **(settings or {})}}
     data["servers"] = servers
     path = tmp_path / "config.toml"
     path.write_text(tomlkit.dumps(data), encoding="utf-8")
@@ -242,6 +241,26 @@ async def test_synthesized_skills_from_cache_without_starting(
         assert s.logged("skills_list")[0]["sources"] == {"synthesized": 2}
         assert s.logged("skill_read")[0]["source"] == "synthesized"
     assert spawned(marker) == []  # nothing was started
+
+
+@pytest.mark.parametrize(
+    ("setting", "expected"),
+    [(None, ["on"]), (False, ["on"]), (True, ["on", "plain"])],
+)
+def test_generated_skills_are_opt_in(
+    tmp_path: Path, table: Any, catalog: Catalog, setting: bool | None, expected: list[str]
+) -> None:
+    write_skill(tmp_path / "skills", "mine", "name: mine\ndescription: d")
+    settings: dict[str, Any] = {"skill_dirs": [str(tmp_path / "skills")]}
+    if setting is not None:
+        settings["generate_skills"] = setting
+    servers = {"plain": table(), "on": table("on", skill=True), "off": table("off", skill=False)}
+    path = tmp_path / "opt-in.toml"
+    path.write_text(tomlkit.dumps({"settings": settings, "servers": servers}), encoding="utf-8")
+    index = build_index(load_config(path), catalog, LocalSkills())
+    generated = [r.entry["frontmatter"]["name"] for r in index.records if r.source == "synthesized"]
+    assert sorted(generated) == expected
+    assert local_uris(index) == ["skill://switchboard-local/mine/SKILL.md"]  # your own are always served
 
 
 async def test_skill_dirs_served_verbatim_and_invalid_ones_skipped(

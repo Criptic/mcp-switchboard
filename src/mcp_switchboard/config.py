@@ -152,7 +152,7 @@ class ServerSpec:
     dynamic_tools: bool = False  # tool set changes at runtime: re-list after every call
     validate_arguments: bool = True  # check call_tool arguments against the cached inputSchema first
     read_cache_seconds: float = 0  # reuse results of identical readOnlyHint calls this long (0 = off)
-    skill: bool = True  # serve a synthesized skill://switchboard/<name>/SKILL.md for this server
+    skill: bool | None = None  # serve a generated skill for this server (None = settings.generate_skills)
 
     def __post_init__(self) -> None:
         # Normalise sequences/mappings so specs are immutable whatever callers pass in.
@@ -229,6 +229,7 @@ class Settings:
     usage_window_days: int = 30  # 0 = whole event log
     peer_event_dirs: tuple[str, ...] = ()  # other machines' mirrored event dirs (doctor compares builds)
     serve_skills: bool = True  # serve skills (io.modelcontextprotocol/skills) to 2026-07-28 clients
+    generate_skills: bool = False  # serve a generated skill://switchboard/<name>/SKILL.md per server
     skill_dirs: tuple[str, ...] = ()  # folders whose <name>/SKILL.md sub-folders are served verbatim
 
 
@@ -302,7 +303,8 @@ _SETTINGS_KEYS = (
     "idle_timeout", "startup_timeout", "call_timeout", "expose", "max_running",
     "events", "event_retention_days", "forward_instructions", "result_budget_bytes",
     "spool_ttl_hours", "detach_max", "breaker_failures", "breaker_cooldown", "usage_boost",
-    "usage_window_days", "peer_event_dirs", "serve_skills", "skill_dirs",
+    "usage_window_days", "peer_event_dirs", "serve_skills", "generate_skills",
+    "skill_dirs",
 )  # fmt: skip
 _SERVER_KEYS = (
     "description", "tags", "transport", "command", "args", "env", "cwd", "url", "headers",
@@ -393,7 +395,7 @@ def _parse_settings(data: Any) -> Settings:
             if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
                 raise ConfigError(f"settings.{key}: expected {what}")
             kwargs[key] = value
-    for key in ("events", "forward_instructions", "serve_skills"):
+    for key in ("events", "forward_instructions", "serve_skills", "generate_skills"):
         if key in table:
             kwargs[key] = _bool(table[key], f"settings.{key}")
     for key in ("spool_ttl_hours", "breaker_cooldown"):

@@ -5,6 +5,13 @@ All notable changes to this project. The format follows
 [Semantic Versioning](https://semver.org/). Details of each version are in
 [DESIGN.md](DESIGN.md).
 
+## [0.5.1] - 2026-12-22
+
+### Changed
+- Generated per-server skills are now **off by default**: they cost about 120 tokens per server in every
+  session and mostly repeat the server directory. Turn them on with `generate_skills = true`, or for one
+  server with `skill = true`. Your own skills (`skill_dirs`) and the skills servers publish are still served.
+
 ## [0.5.0] - 2026-12-22
 
 ### Added

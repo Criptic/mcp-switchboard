@@ -922,8 +922,8 @@ left out, the others are served.
   registered with `Server.add_request_handler`. On handshake-era connections, and with
   `serve_skills = false`, nothing is advertised and `skills/*` and `resources/*` answer `-32601`, as in
   0.4.0.
-- **Synthesized skills** (`settings.serve_skills`, default true; per server `skill = false` turns one
-  off): `skill://switchboard/<name>/SKILL.md`. `<name>` = the server name if it is a valid skill name,
+- **Synthesized skills** (`settings.generate_skills`, default false since 0.5.1; per server `skill = true`
+  or `false` overrides it): `skill://switchboard/<name>/SKILL.md`. `<name>` = the server name if it is a valid skill name,
   else normalized to the Agent Skills rules, with `-2`, `-3` … when taken.
   Body: configured description, how to use `describe_tools` / `call_tool` / `get_result`, the cached
   usage notes (when `forward_instructions`), cached tool names with one-line summaries.

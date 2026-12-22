@@ -28,7 +28,8 @@ breaker_failures = 3      # failed starts in a row before a server fails fast ..
 breaker_cooldown = 30     # ... for this many seconds; then one retry is allowed
 usage_boost = 0.5         # rank often-used tools higher in search_tools (0 = off)
 usage_window_days = 30    # calls counted for usage ranking and `pin top` (0 = whole event log)
-serve_skills = true       # offer skills (Skills over MCP): one generated per server + the servers' own + skill_dirs
+serve_skills = true       # offer skills (Skills over MCP): the servers' own + skill_dirs
+# generate_skills = true   # also one generated skill per server (~120 tokens each in the client's skill list)
 # skill_dirs = ["~/agent-skills"]  # your own skills, <dir>/<name>/SKILL.md (relative paths: from this file's folder)
 # peer_event_dirs = ["/mnt/shared/other-machine/mcp-switchboard/events"]  # doctor compares their version/build
 
@@ -82,7 +83,7 @@ args = ["mcp-for-blender"]  # the Blender MCP server ("MCP for Blender")
 call_timeout = 600        # renders and generations take minutes
 # validate_arguments = false  # (default true) skip the gateway's check of call_tool arguments
 # read_cache_seconds = 5      # (default 0) answer identical read-only calls from memory this long
-# skill = false               # (default true) serve no generated skill for this server
+# skill = true                # a generated skill for this server (default: settings.generate_skills)
 
 [servers.colab]
 description = "Run Python on a Google Colab runtime (GPU): notebooks, files, packages"
