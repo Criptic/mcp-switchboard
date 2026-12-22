@@ -72,16 +72,16 @@ def test_client_targets(home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPa
 
 def test_distribution_and_command_names(monkeypatch: pytest.MonkeyPatch) -> None:
     """The distribution is ``mcp-switchboard-gateway``; the command stays ``mcp-switchboard``. ``uvx`` gets
-    the git source, never the bare name: it is not registered on PyPI, so anyone could take it."""
+    the distribution name: ``mcp-switchboard`` on PyPI is an unrelated project."""
     assert (clients.DISTRIBUTION, clients.PACKAGE) == ("mcp-switchboard-gateway", "mcp-switchboard")
     if "site-packages" not in Path(clients.__file__).resolve().parts:  # running from a source checkout
         root = clients._source_root()
         assert root is not None and (root / "src" / "mcp_switchboard" / "clients.py").is_file()
     monkeypatch.setattr(clients.metadata, "distribution", _no_distribution)
-    assert clients._package_source() == "git+https://github.com/Criptic/mcp-switchboard"
+    assert clients._package_source() == "mcp-switchboard-gateway"
     from_index = SimpleNamespace(read_text=lambda name: None)  # installed without a direct URL
     monkeypatch.setattr(clients.metadata, "distribution", lambda name: from_index)
-    assert clients._package_source() == clients.GIT_SOURCE
+    assert clients._package_source() == clients.DISTRIBUTION
 
 
 def _no_distribution(name: str) -> None:
@@ -111,7 +111,7 @@ def test_gateway_launch_resolution(monkeypatch: pytest.MonkeyPatch, tmp_path: Pa
     assert command == "/x/uvx"
     assert args == [
         "--from",
-        "git+https://github.com/Criptic/mcp-switchboard",  # the source ...
+        "mcp-switchboard-gateway",  # the source ...
         "mcp-switchboard",  # ... provides the `mcp-switchboard` command
         "serve",
         "--config",

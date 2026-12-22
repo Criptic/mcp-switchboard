@@ -46,10 +46,7 @@ from mcp_switchboard.config import (
 
 CLIENTS = ("claude", "codex", "cursor", "gemini", "vscode", "t3")  # t3: print instructions only
 PACKAGE = "mcp-switchboard"  # the console command (and the import package, with "_")
-DISTRIBUTION = "mcp-switchboard-gateway"  # the name in pyproject.toml (not registered on PyPI yet)
-# What ``uvx --from`` runs when the package's origin is unknown. Never the bare distribution name: while
-# it is unregistered, anyone could publish a package under it.
-GIT_SOURCE = "git+https://github.com/Criptic/mcp-switchboard"
+DISTRIBUTION = "mcp-switchboard-gateway"  # the name in pyproject.toml / on PyPI
 GATEWAY_STARTUP_TIMEOUT = 60  # seconds a client should wait for the gateway itself to come up
 
 # Top-level key holding the server table in each JSON-based client file.
@@ -211,7 +208,7 @@ def _package_source() -> str:
             if sys.platform == "win32" and re.match(r"^/[A-Za-z]:", path):
                 path = path[1:]
             return str(Path(path))
-    return GIT_SOURCE
+    return DISTRIBUTION
 
 
 def is_gateway_spec(spec: ServerSpec) -> bool:

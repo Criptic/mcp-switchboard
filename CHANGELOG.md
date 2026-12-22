@@ -7,6 +7,10 @@ All notable changes to this project. The format follows
 
 ## [0.5.1] - 2026-12-22
 
+### Added
+- First release on PyPI: `uv tool install mcp-switchboard-gateway`. `install` falls back to that name again
+  when it finds no installed executable.
+
 ### Changed
 - Generated per-server skills are now **off by default**: they cost about 120 tokens per server in every
   session and mostly repeat the server directory. Turn them on with `generate_skills = true`, or for one
@@ -109,5 +113,6 @@ Ideas adopted from other lazy MCP gateways.
   (instructions for T3 Code), with backups; `doctor`, `init`, `add`, `remove`, `index`, `tools`,
   `call`.
 
-[0.5.0]: https://github.com/Criptic/mcp-switchboard/releases/tag/v0.5.0
-[0.4.0]: https://github.com/Criptic/mcp-switchboard/releases/tag/v0.4.0
+[0.5.1]: https://github.com/Criptic/mcp-switchboard/releases/tag/v0.5.1
+[0.5.0]: https://github.com/Criptic/mcp-switchboard/commit/eda9e9a
+[0.4.0]: https://github.com/Criptic/mcp-switchboard/commit/fdc093d

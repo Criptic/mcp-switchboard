@@ -964,9 +964,8 @@ left out, the others are served.
   again on the server's next start.
 
 ### Launch fallback
-`mcp-switchboard-gateway` is not registered on PyPI, so `gateway_launch` never writes the bare name: without
-an installed executable or a source checkout it uses `uvx --from <local path it was installed from>`, else
-`uvx --from git+https://github.com/Criptic/mcp-switchboard`.
+Without an installed executable or a source checkout, `gateway_launch` writes `uvx --from <local path it was
+installed from>`, else `uvx --from mcp-switchboard-gateway` (0.5.0, before the PyPI release: the git URL).
 
 ### Event log additions (v0.5)
 Additive: `upstream_start.reason = "skill"`; events `skills_list` {skill_count, total, page, sources

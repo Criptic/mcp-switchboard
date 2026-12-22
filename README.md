@@ -1,7 +1,8 @@
 # mcp-switchboard
 
 [![CI](https://github.com/Criptic/mcp-switchboard/actions/workflows/ci.yml/badge.svg)](https://github.com/Criptic/mcp-switchboard/actions/workflows/ci.yml)
-[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![PyPI](https://img.shields.io/pypi/v/mcp-switchboard-gateway.svg)](https://pypi.org/project/mcp-switchboard-gateway/)
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](https://github.com/Criptic/mcp-switchboard/blob/main/LICENSE)
 
 **One MCP server in your agent's config instead of all of them.** mcp-switchboard is a
 lazy-loading MCP gateway: your agent (Claude Code, Codex, Gemini CLI, Cursor, VS Code,
@@ -10,7 +11,7 @@ describe and call their tools. The real MCP servers are started only when one of
 actually needed, kept warm for a while, and stopped again when idle.
 
 ```sh
-uv tool install git+https://github.com/Criptic/mcp-switchboard   # provides the `mcp-switchboard` command
+uv tool install mcp-switchboard-gateway   # provides the `mcp-switchboard` command
 mcp-switchboard init
 mcp-switchboard import --from claude --remove
 mcp-switchboard install claude
@@ -86,17 +87,19 @@ Measure your own setup with `mcp-switchboard bench` (see [Benchmark](#benchmark)
 
 ## Install
 
-Python 3.12+. Install from this repository; the command is `mcp-switchboard`.
+Python 3.12+. The PyPI package is **`mcp-switchboard-gateway`**; the command it installs is
+`mcp-switchboard`.
 
 ```sh
-uv tool install git+https://github.com/Criptic/mcp-switchboard
+uv tool install mcp-switchboard-gateway
 # or
-pipx install git+https://github.com/Criptic/mcp-switchboard
+pipx install mcp-switchboard-gateway
+# or the latest source
+uv tool install git+https://github.com/Criptic/mcp-switchboard
 mcp-switchboard --version
 ```
 
-A PyPI release is planned but **not available yet**: do not install this project from PyPI by name.
-`mcp-switchboard` there is an unrelated project.
+Mind the name: `mcp-switchboard` on PyPI is an unrelated project.
 
 ## Quick start
 
@@ -126,7 +129,7 @@ that writes client files takes `--dry-run`.
 `mcp-switchboard` executable (e.g. `~/.local/bin/mcp-switchboard` after `uv tool install`), so
 it works without a shell, also on Windows. If the package is not installed as a tool but run from
 a source checkout, it writes `uv run --directory <checkout> mcp-switchboard serve`; otherwise
-`uvx --from git+https://github.com/Criptic/mcp-switchboard mcp-switchboard serve`.
+`uvx --from mcp-switchboard-gateway mcp-switchboard serve`.
 
 ### What `install` writes
 
@@ -159,7 +162,7 @@ itself.
 
 `~/.mcp-switchboard/config.toml` (override with `--config PATH` or `$MCP_SWITCHBOARD_CONFIG`;
 state dir `$MCP_SWITCHBOARD_HOME`). A complete commented example is in
-[`examples/config.toml`](examples/config.toml).
+[`examples/config.toml`](https://github.com/Criptic/mcp-switchboard/blob/main/examples/config.toml).
 
 ```toml
 pin = ["blender__get_scene_info", "github__get_issue"]   # top-level, before any table: see Pinned tools
@@ -231,7 +234,7 @@ GITHUB_TOKEN=...
 With `headers = { Authorization = "Bearer ${MY_TOKEN}" }` the secret is then in neither the
 config nor any agent app's settings. Keep the file private (`chmod 600 ~/.mcp-switchboard/secrets.env`
 on macOS/Linux). It is read every time a
-server starts, so edits need no restart. See [SECURITY.md](SECURITY.md).
+server starts, so edits need no restart. See [SECURITY.md](https://github.com/Criptic/mcp-switchboard/blob/main/SECURITY.md).
 
 ### What `import` moves, and what it leaves
 
@@ -455,7 +458,7 @@ and their latency, idle stops, crashes, failed starts.
   `meta` (the discovery meta-tools), `call` (`server`, `tool`, `args_digest`, `duration_ms`,
   `cold_start`, `is_error`, `error_kind`, …), `skills_list`/`skill_get`/`skill_read`,
   `config_reload` and more. The schema and the
-  `args_digest` algorithm (with test vectors) are specified in [DESIGN.md](DESIGN.md#a-event-log-for-external-monitoring-tools--schema-v1),
+  `args_digest` algorithm (with test vectors) are specified in [DESIGN.md](https://github.com/Criptic/mcp-switchboard/blob/main/DESIGN.md#a-event-log-for-external-monitoring-tools--schema-v1),
   together with how to link agent session logs to gateway events.
 - **Privacy:** no results are logged and arguments only as a short redacted preview: values of
   secret-looking keys (`token`, `password`, `api_key`, `auth`, `cookie`, …) are replaced by `***`,
@@ -585,9 +588,9 @@ uv sync
 uv run pytest -q
 ```
 
-The design contract (module APIs, config format, event log schema) is in [DESIGN.md](DESIGN.md);
-see [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
+The design contract (module APIs, config format, event log schema) is in [DESIGN.md](https://github.com/Criptic/mcp-switchboard/blob/main/DESIGN.md);
+see [CONTRIBUTING.md](https://github.com/Criptic/mcp-switchboard/blob/main/CONTRIBUTING.md) and [CHANGELOG.md](https://github.com/Criptic/mcp-switchboard/blob/main/CHANGELOG.md).
 
 ## License
 
-[Apache-2.0](LICENSE)
+[Apache-2.0](https://github.com/Criptic/mcp-switchboard/blob/main/LICENSE)
