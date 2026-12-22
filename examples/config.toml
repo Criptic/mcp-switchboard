@@ -1,0 +1,123 @@
+# EXAMPLE mcp-switchboard config -- copy to ~/.mcp-switchboard/config.toml and adapt.
+# Nothing here is started up front: agents see one line per server (name, description,
+# tags) and a server is launched only when one of its tools is actually needed.
+#
+# ${VAR} / ${VAR:-default} are expanded from the environment when a server is started,
+# so secrets stay in your environment, never in this file or in the tool cache.
+# Values can also come from ~/.mcp-switchboard/secrets.env (KEY=VALUE lines, # comments;
+# the process environment wins). Keep that file private (chmod 600 on macOS/Linux).
+
+# Pinned tools are listed natively (as <server>__<tool>) from the cached catalog, so the agent
+# can call them without searching first. "server" pins all its tools. Top-level keys like this
+# one must come before the first [table]. Manage with `mcp-switchboard pin add|remove|top`.
+pin = ["github__create_pull_request", "filesystem__read_file"]
+
+[settings]
+idle_timeout = 600        # stop an upstream after 10 min without calls (0 = never)
+startup_timeout = 60      # spawn + initialize + tools/list must finish within this
+call_timeout = 300        # per proxied tool call
+expose = "discovery"      # "discovery": meta-tools only | "activate": + activate_server
+max_running = 8           # beyond this, the least-recently-used idle upstream is stopped
+events = true             # event log for monitoring: ~/.mcp-switchboard/logs/events/
+event_retention_days = 30 # event logs older than this are deleted on gateway start (0 = keep forever)
+forward_instructions = true  # append a server's usage notes to its first call result in a session
+result_budget_bytes = 32768  # bigger results are spooled to disk; the agent pages them with get_result (0 = never)
+spool_ttl_hours = 24      # spooled and detached results are kept this long
+detach_max = 8            # concurrent call_tool(detach=true) calls per gateway
+breaker_failures = 3      # failed starts in a row before a server fails fast ...
+breaker_cooldown = 30     # ... for this many seconds; then one retry is allowed
+usage_boost = 0.5         # rank often-used tools higher in search_tools (0 = off)
+usage_window_days = 30    # calls counted for usage ranking and `pin top` (0 = whole event log)
+# peer_event_dirs = ["/mnt/shared/other-machine/mcp-switchboard/events"]  # doctor compares their version/build
+
+# Search vocabulary: a query word also matches its expansion (as if you had typed it).
+[aliases]
+k8s = "kubernetes"
+nb = "notebook"
+gh = "github"
+
+# --- stdio servers (spawned on demand) ------------------------------------------------
+
+[servers.github]
+# The description is what the agent routes on: name the things it can do.
+description = "GitHub: repositories, issues, pull requests, code search, releases"
+tags = ["git", "pr", "issues", "code-review"]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-github"]
+env = { GITHUB_PERSONAL_ACCESS_TOKEN = "${GITHUB_TOKEN}" }
+deny_tools = ["delete_*", "merge_pull_request"]   # fnmatch globs; deny wins over allow
+
+[servers.filesystem]
+description = "Read, write and search files in the projects and notes folders"
+tags = ["files", "fs"]
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "/path/to/projects", "/path/to/notes"]
+idle_timeout = 120        # cheap to restart: let it go quickly
+
+[servers.postgres]
+description = "Query the analytics Postgres database (read-only SQL)"
+tags = ["sql", "database", "db"]
+command = "uvx"
+args = ["postgres-mcp", "--access-mode=restricted"]
+env = { DATABASE_URI = "${ANALYTICS_DB_URL:-postgresql://localhost/analytics}" }
+allow_tools = ["list_*", "get_*", "execute_sql", "explain_query"]
+
+[servers.playwright]
+description = "Drive a real browser: open pages, click, fill forms, take screenshots"
+tags = ["browser", "web", "e2e", "screenshot"]
+command = "npx"
+args = ["@playwright/mcp@latest", "--headless"]
+startup_timeout = 120     # first run downloads a browser
+keep_alive = true         # once started, keep the browser session for the whole run
+
+[servers.blender]
+# Long usage instructions (scripting tips, "ask before paid render_cloud") reach the agent as
+# usage notes with the first call, or via describe_tools("blender").
+description = "Drive a running Blender: run bpy Python, inspect and render the scene, import or generate 3D assets"
+tags = ["3d", "blender", "render", "modeling"]
+command = "uvx"
+args = ["mcp-for-blender"]  # the Blender MCP server ("MCP for Blender")
+call_timeout = 600        # renders and generations take minutes
+# validate_arguments = false  # (default true) skip the gateway's check of call_tool arguments
+# read_cache_seconds = 5      # (default 0) answer identical read-only calls from memory this long
+
+[servers.colab]
+description = "Run Python on a Google Colab runtime (GPU): notebooks, files, packages"
+tags = ["python", "gpu", "notebook", "colab"]
+command = "uvx"
+args = ["git+https://github.com/googlecolab/colab-mcp"]   # NOT `uvx colab-mcp`: that PyPI name is another project
+dynamic_tools = true      # tools appear after a browser tab connects: re-list after every call
+keep_alive = true         # a restart loses the browser connection and the runtime state
+startup_timeout = 180     # uvx resolves the git URL and imports fastmcp on every start: 1-2 min on Windows
+call_timeout = 180        # the connect tool blocks for up to a minute
+
+# --- remote servers (streamable HTTP; transport inferred from url) --------------------
+
+[servers.team-tools]
+description = "Internal team tools: deployments, feature flags, on-call schedule"
+tags = ["deploy", "flags", "oncall"]
+url = "https://mcp.example.com/mcp"
+# MY_TOKEN comes from the environment or from ~/.mcp-switchboard/secrets.env:
+#   MY_TOKEN=...
+# so the token is in neither this file nor any agent app's settings.
+headers = { Authorization = "Bearer ${MY_TOKEN}" }
+read_cache_seconds = 5    # answer identical read-only calls (readOnlyHint) from memory for 5 s
+
+[servers.linear]
+description = "Linear issue tracker: issues, projects, cycles, comments"
+tags = ["issues", "tickets", "planning"]
+url = "https://mcp.linear.app/mcp"
+headers = { Authorization = "Bearer ${LINEAR_API_KEY}" }   # static token; no OAuth flow
+call_timeout = 60
+
+# --- profiles: `mcp-switchboard serve --profile codex` sees only these ---------------
+
+[profiles.codex]
+servers = ["github", "filesystem", "postgres"]
+pin = ["postgres__execute_sql"]   # replaces the top-level pin list for this profile
+
+[profiles.browser]
+servers = ["playwright", "filesystem"]
+
+[profiles.creative]
+servers = ["blender", "colab", "filesystem"]

@@ -1,0 +1,84 @@
+[project]
+name = "mcp-switchboard-gateway"
+version = "0.4.0"
+description = "Lazy-loading MCP gateway: agents see a tiny directory of your MCP servers and only start the ones they actually use."
+readme = "README.md"
+requires-python = ">=3.12"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+authors = [{ name = "David Weik" }]
+keywords = [
+    "mcp",
+    "model-context-protocol",
+    "gateway",
+    "proxy",
+    "lazy-loading",
+    "ai-agents",
+    "llm",
+    "claude-code",
+    "codex",
+    "tools",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Software Development :: Libraries :: Application Frameworks",
+    "Topic :: Utilities",
+]
+dependencies = [
+    "mcp>=2.3,<3",
+    "tomlkit>=0.13",
+    "anyio>=4.11",
+    "httpx2>=2.10",
+    "jsonschema>=4.20",  # already required by mcp; used directly by validation.py
+]
+
+[project.urls]
+Homepage = "https://github.com/Criptic/mcp-switchboard"
+Repository = "https://github.com/Criptic/mcp-switchboard"
+Issues = "https://github.com/Criptic/mcp-switchboard/issues"
+Changelog = "https://github.com/Criptic/mcp-switchboard/blob/main/CHANGELOG.md"
+
+[project.scripts]
+mcp-switchboard = "mcp_switchboard.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8", "pytest-timeout>=2.3", "anyio[trio]>=4.5"]
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mcp_switchboard"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "src/",
+    "tests/",
+    "examples/",
+    "README.md",
+    "DESIGN.md",
+    "CHANGELOG.md",
+    "CONTRIBUTING.md",
+    "SECURITY.md",
+    "LICENSE",
+    "NOTICE",
+    "pyproject.toml",
+    "uv.lock",
+]
+exclude = ["**/__pycache__", "**/*.pyc"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+timeout = 120
+addopts = "-p anyio"
