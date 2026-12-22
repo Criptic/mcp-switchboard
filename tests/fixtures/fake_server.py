@@ -6,6 +6,7 @@ Usage::
         [--tools echo,add,slow,crash,bump_tools,fail,sloppy,progress,grow,big,image,ask]
         [--startup-delay SECS] [--fail-start] [--marker-file PATH] [--page-size N]
         [--grandchild-file PATH] [--instructions TEXT] [--resources] [--fail-while PATH]
+        [--skills] [--skill-page-size N] [--skill-script PATH]
 
 On start it appends one line to ``--marker-file`` (so tests can prove whether it was spawned)
 and writes a line to stderr. ``--grandchild-file`` spawns a child process that appends its pid as a line to
@@ -18,6 +19,13 @@ a tiny PNG; ``ask(question)`` sends ``elicitation/create`` to the client (if it 
 capability) and reports the answer. ``--resources`` adds the resources and prompts capabilities
 (``mem://readme``, ``mem://big``, ``mem://pixel``, template ``mem://item/{id}``, prompt ``greet``).
 ``--fail-while PATH`` fails the start like ``--fail-start`` while PATH exists.
+``--skills`` declares the io.modelcontextprotocol/skills extension (and resources) and serves
+``skills/list`` (paged by ``--skill-page-size``), ``skills/get`` and the skill files: ``demo``
+(``skill://fake/demo/...``, two files), ``gen`` (``repo://fake/tools/gen/SKILL.md``, a non-skill
+scheme) and ``live`` (``resources: "dynamic"``). ``--skill-script PATH`` names a JSON file, read on
+every request, that changes this: ``declare`` (false: no extension), ``files`` ({uri: text}, merged
+over the default files; null removes one), ``entries`` (replaces the skills/list entries),
+``list`` / ``get`` ("hang": never answer, "crash": exit) and ``content_uri`` (the URI claimed by reads).
 
 Deliberately standard-library only: importing the MCP SDK costs seconds per spawn (tens of
 seconds on a loaded Windows box), which the lifecycle tests pay on every start. The protocol
@@ -29,6 +37,7 @@ Each request is served on its own thread, so a running ``slow`` call never block
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import subprocess
@@ -196,6 +205,47 @@ GROWN_TOOL: dict[str, Any] = {
 }
 
 
+SKILLS_EXTENSION = "io.modelcontextprotocol/skills"
+SKILL_FILES = {
+    "skill://fake/demo/SKILL.md": (
+        "---\nname: demo\ndescription: Use when testing pass-through skills.\nlicense: MIT\n---\n\n"
+        "# Demo\n\nThe first half is ALPHA. Read references/extra.md for the rest.\n"
+    ),
+    "skill://fake/demo/references/extra.md": "The second half is OMEGA-9.\n",
+    "repo://fake/tools/gen/SKILL.md": "---\nname: gen\ndescription: Use when generating things.\n---\n\n# Gen\n",
+}
+DYNAMIC_SKILL = "skill://fake/live/SKILL.md"
+
+
+def _skill_entries(files: dict[str, str]) -> list[dict[str, Any]]:
+    def manifest(prefix: str) -> list[dict[str, Any]]:
+        return [
+            {"uri": u, "digest": "sha256:" + hashlib.sha256(t.encode()).hexdigest(), "size": len(t.encode())}
+            for u, t in files.items()
+            if u.startswith(prefix)
+        ]
+
+    entries = [
+        {
+            "uri": "skill://fake/demo/SKILL.md",
+            "frontmatter": {"name": "demo", "description": "Use when testing pass-through skills.", "license": "MIT"},
+            "resources": manifest("skill://fake/demo/"),
+            "_meta": {"example.org/kept": True},
+        },
+        {
+            "uri": "repo://fake/tools/gen/SKILL.md",
+            "frontmatter": {"name": "gen", "description": "Use when generating things."},
+            "resources": manifest("repo://fake/tools/gen/"),
+        },
+        {
+            "uri": DYNAMIC_SKILL,
+            "frontmatter": {"name": "live", "description": "Use when you need the current time."},
+            "resources": "dynamic",
+        },
+    ]
+    return [e for e in entries if e["uri"] in files or e["uri"] == DYNAMIC_SKILL]
+
+
 class Garbled(Exception):
     """Raised by the garble tool: reply with an unparseable line instead of a result."""
 
@@ -220,12 +270,18 @@ class FakeServer:
         page_size: int | None,
         instructions: str | None,
         resources: bool = False,
+        skills: bool = False,
+        skill_page_size: int | None = None,
+        skill_script: Path | None = None,
     ) -> None:
         self.name = name
         self.tools = [TOOL_DEFS[t] for t in tool_names]
         self.page_size = page_size
         self.instructions = instructions
         self.resources = resources
+        self.skills = skills
+        self.skill_page_size = skill_page_size
+        self.skill_script = skill_script
         self.announce_on_next = False  # grow(): send list_changed before the next reply
         self.client_capabilities: dict[str, Any] = {}
         self._out = sys.stdout.buffer
@@ -233,6 +289,22 @@ class FakeServer:
         self._pending: dict[str, tuple[threading.Event, list[dict[str, Any]]]] = {}  # our requests to the client
         self._next_id = 0
         self.asked = 0  # get_job answers so far
+
+    def script(self) -> dict[str, Any]:
+        path = self.skill_script
+        return json.loads(path.read_text(encoding="utf-8")) if path is not None and path.exists() else {}
+
+    def skill_files(self) -> dict[str, str]:
+        merged = {**SKILL_FILES, **self.script().get("files", {})}
+        return {uri: text for uri, text in merged.items() if text is not None}
+
+    def skill_entries(self, action: str) -> list[dict[str, Any]]:
+        script = self.script()
+        if script.get(action) == "crash":
+            os._exit(3)
+        if script.get(action) == "hang":
+            time.sleep(3600)
+        return script.get("entries") or _skill_entries(self.skill_files())
 
     def send(self, message: dict[str, Any]) -> None:
         data = (json.dumps({"jsonrpc": "2.0", **message}) + "\n").encode("utf-8")
@@ -286,6 +358,8 @@ class FakeServer:
                 capabilities: dict[str, Any] = {"tools": {"listChanged": True}}
                 if self.resources:
                     capabilities |= {"resources": {}, "prompts": {}}
+                if self.skills and self.script().get("declare", True):
+                    capabilities |= {"resources": {}, "extensions": {SKILLS_EXTENSION: {}}}
                 result = {
                     "protocolVersion": params["protocolVersion"],
                     "capabilities": capabilities,
@@ -306,12 +380,29 @@ class FakeServer:
             case "tools/call":
                 token = (params.get("_meta") or {}).get("progressToken")
                 return self.call(params["name"], params.get("arguments") or {}, token)
-            case "resources/list" if self.resources:
-                return {"resources": RESOURCES}
-            case "resources/templates/list" if self.resources:
-                return {"resourceTemplates": TEMPLATES}
+            case "resources/list" if self.resources or self.skills:
+                return {"resources": RESOURCES if self.resources else []}
+            case "resources/templates/list" if self.resources or self.skills:
+                return {"resourceTemplates": TEMPLATES if self.resources else []}
+            case "resources/read" if self.skills and (
+                params["uri"] in self.skill_files() or params["uri"].startswith("skill://fake/live/")
+            ):
+                return {"contents": [self.read_skill(params["uri"])]}
             case "resources/read" if self.resources:
                 return {"contents": [self.read(params["uri"])]}
+            case "skills/list" if self.skills:
+                entries = self.skill_entries("list")
+                start = int(params.get("cursor") or 0)
+                end = len(entries) if self.skill_page_size is None else start + self.skill_page_size
+                result: dict[str, Any] = {"skills": entries[start:end], "ttlMs": 1000, "cacheScope": "public"}
+                if end < len(entries):
+                    result["nextCursor"] = str(end)
+                return result
+            case "skills/get" if self.skills:
+                found = [e for e in self.skill_entries("get") if e["uri"] == params.get("uri")]
+                if not found:
+                    raise RpcError(INVALID_PARAMS, f"unknown skill: {params.get('uri')}")
+                return {"skill": found[0], "ttlMs": 1000, "cacheScope": "public"}
             case "prompts/list" if self.resources:
                 return {"prompts": PROMPTS}
             case "prompts/get" if self.resources:
@@ -321,6 +412,15 @@ class FakeServer:
                 message = {"role": "user", "content": {"type": "text", "text": f"Say hello to {who}."}}
                 return {"description": "Greeting", "messages": [message]}
         raise RpcError(METHOD_NOT_FOUND, f"method not found: {method}")
+
+    def read_skill(self, uri: str) -> dict[str, Any]:
+        if uri == DYNAMIC_SKILL:
+            text = "---\nname: live\ndescription: Use when you need the current time.\n---\n\nSee now.md.\n"
+        elif uri.startswith("skill://fake/live/"):
+            text = f"generated {uri.rsplit('/', 1)[1]}\n"
+        else:
+            text = self.skill_files()[uri]
+        return {"uri": self.script().get("content_uri", uri), "mimeType": "text/markdown", "text": text}
 
     def read(self, uri: str) -> dict[str, Any]:
         if uri == "mem://readme":
@@ -422,6 +522,9 @@ def main() -> None:
     parser.add_argument("--instructions")
     parser.add_argument("--resources", action="store_true")
     parser.add_argument("--fail-while", type=Path)
+    parser.add_argument("--skills", action="store_true")
+    parser.add_argument("--skill-page-size", type=int)
+    parser.add_argument("--skill-script", type=Path)
     opts = parser.parse_args()
 
     if opts.marker_file:
@@ -441,7 +544,16 @@ def main() -> None:
         sys.exit(2)
 
     tools = [t for t in opts.tools.split(",") if t]
-    FakeServer(opts.name, tools, opts.page_size, opts.instructions, opts.resources).serve()
+    FakeServer(
+        opts.name,
+        tools,
+        opts.page_size,
+        opts.instructions,
+        opts.resources,
+        opts.skills,
+        opts.skill_page_size,
+        opts.skill_script,
+    ).serve()
 
 
 if __name__ == "__main__":

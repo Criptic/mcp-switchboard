@@ -38,6 +38,7 @@ mcp-switchboard/
     events.py                         # v0.2: event log writer/reader, args_digest, redaction
     spool.py, usage.py, bench.py      # v0.3: large-result spool, usage ranking, token benchmark
     suggest.py, validation.py, buildinfo.py   # v0.4: did-you-mean ranking, argument checks, build id
+    skills.py                         # v0.5: skills over MCP (generated, local, upstream)
   tests/
     conftest.py                       # shared fixtures (see below)
     fixtures/fake_server.py           # standard-library stdio MCP server used by the tests
@@ -46,6 +47,7 @@ mcp-switchboard/
     test_events.py, test_monitoring.py  # v0.2
     test_v03_gateway.py, test_usage.py, test_bench.py  # v0.3
     test_v04_audit.py                 # v0.4
+    test_skills.py                    # v0.5
 ```
 
 ## Config file (TOML)
@@ -904,3 +906,71 @@ at most once per key and window. ≤512 keys tracked.
 Additive, all optional for readers: `call.cached` (bool), `call.error_kind = "invalid_arguments"`,
 event `config_reload`, `gateway_start.build`, `gateway_start.schema_tokens.describe` /
 `.output_schema`, `meta.confidence` / `meta.top` (search_tools), `gateway_stop.reason`.
+
+---
+
+## v0.5 — Skills over MCP (`io.modelcontextprotocol/skills`, SEP-2640)
+
+`skills.py` builds a `SkillIndex` from local state only (config, catalog cache, `skill_dirs`), so
+listing skills never starts an upstream. Every skill is built on its own: one that fails is logged and
+left out, the others are served.
+
+- **Negotiation.** The SDK's `server/discover` handler derives capabilities from
+  `Server.get_capabilities(protocol_version=...)`; `_GatewayServer` overrides it so that only
+  2026-07-28+ connections see `capabilities.extensions["io.modelcontextprotocol/skills"] = {}` and a
+  plain `resources: {}` capability (no subscribe/listChanged). `skills/list` and `skills/get` are
+  registered with `Server.add_request_handler`. On handshake-era connections, and with
+  `serve_skills = false`, nothing is advertised and `skills/*` and `resources/*` answer `-32601`, as in
+  0.4.0.
+- **Synthesized skills** (`settings.serve_skills`, default true; per server `skill = false` turns one
+  off): `skill://switchboard/<name>/SKILL.md`. `<name>` = the server name if it is a valid skill name,
+  else normalized to the Agent Skills rules, with `-2`, `-3` … when taken.
+  Body: configured description, how to use `describe_tools` / `call_tool` / `get_result`, the cached
+  usage notes (when `forward_instructions`), cached tool names with one-line summaries.
+- **Local skills**: every sub-folder of a `settings.skill_dirs` entry (relative paths resolve against
+  the config file's folder) that holds a `SKILL.md` whose frontmatter `name` equals the folder name,
+  served verbatim as `skill://switchboard-local/<name>/<file>`, file names percent-encoded (hidden files
+  and `__pycache__` skipped; > 512 files or > 16 MiB, bad frontmatter, a name mismatch: skipped and
+  logged once). Frontmatter is parsed with PyYAML's safe loader restricted to YAML 1.2 scalars
+  (`yes` and dates stay strings): hosts compare it field by field.
+- **Upstream skills**: when an upstream declares the extension (in `extensions`, or `experimental`), a
+  start pages through its `skills/list` after its tools were cached and stores the entries in the catalog
+  (`skills` key; `[]` = none offered, absent = never listed). Upstream sessions still use the
+  handshake (`initialize`); the request is sent on that session.
+  - `check_upstream_entry` drops entries that break the spec (name, description, `_meta`, a manifest
+    without its `SKILL.md`, files outside the skill's directory or with `..`, per-skill limits); at most
+    500 entries / 2 MiB per upstream are kept.
+  - The listing never costs the tools: it is bounded (3 s, at most half of the remaining
+    `startup_timeout`). After a timeout the upstream is not asked again for 10 minutes; if the request
+    killed the server, it is restarted and not asked again by this gateway.
+  - Gateway URIs: `skill://<p>/<f>` → `skill://<server>/<p>/<f>`, `<scheme>://<rest>` →
+    `skill://<server>/_<scheme>/<rest>`; frontmatter/digests/sizes unchanged;
+    `_meta["dev.mcp-switchboard/upstream"] = server`. Nested skills share file URIs with the enclosing
+    one. Upstreams named `switchboard` or `switchboard-local` do not get their skills served: those
+    prefixes are the gateway's.
+  - `resources/read` of a mapped URI (or any URI under a passed-through skill's root, for `"dynamic"`
+    skills) starts the upstream (start reason `skill`). Returned content always gets a URI inside
+    `skill://<server>/`, whatever the upstream claims.
+  - Freshness: `skills/get` asks a running upstream and updates the cache with the answer (`-32602`
+    drops the skill); a read whose bytes do not match the listed digest re-lists that upstream's skills
+    before it returns; `skills/list` and `list_resources` re-list running upstreams in the background
+    when their listing is older than the TTL.
+- Results carry `resultType: "complete"`, `ttlMs: 60000`, `cacheScope: "private"`; `skills/list`
+  pages by 50 (`cursor` = offset). Unknown skill or resource URIs → `-32602`.
+- Clients without native skills: `list_servers` rows gain `skills` (count of cached upstream skills,
+  only when non-zero), `list_resources(server)` gains `skills` (name, description, upstream URI), and
+  `read_resource` accepts gateway skill URIs (server `switchboard` for synthesized/local ones).
+- A 0.4.0 process that shares `catalog.json` drops the `skills` key when it saves; the skills are listed
+  again on the server's next start.
+
+### Launch fallback
+`mcp-switchboard-gateway` is not registered on PyPI, so `gateway_launch` never writes the bare name: without
+an installed executable or a source checkout it uses `uvx --from <local path it was installed from>`, else
+`uvx --from git+https://github.com/Criptic/mcp-switchboard`.
+
+### Event log additions (v0.5)
+Additive: `upstream_start.reason = "skill"`; events `skills_list` {skill_count, total, page, sources
+({synthesized, local, upstream} counts), upstreams, duration_ms}, `skill_get` {server, uri, source,
+live, is_error}, `skill_read` {server, uri, source, via (`resources/read`/`read_resource`),
+upstream_uri, cold_start, bytes, duration_ms, is_error, error}, `skills_indexed` {server,
+skill_count, skills (names)} (when an upstream's cached skill entries changed).

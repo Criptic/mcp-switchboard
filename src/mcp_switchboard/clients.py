@@ -46,7 +46,10 @@ from mcp_switchboard.config import (
 
 CLIENTS = ("claude", "codex", "cursor", "gemini", "vscode", "t3")  # t3: print instructions only
 PACKAGE = "mcp-switchboard"  # the console command (and the import package, with "_")
-DISTRIBUTION = "mcp-switchboard-gateway"  # the name on PyPI / in pyproject.toml
+DISTRIBUTION = "mcp-switchboard-gateway"  # the name in pyproject.toml (not registered on PyPI yet)
+# What ``uvx --from`` runs when the package's origin is unknown. Never the bare distribution name: while
+# it is unregistered, anyone could publish a package under it.
+GIT_SOURCE = "git+https://github.com/Criptic/mcp-switchboard"
 GATEWAY_STARTUP_TIMEOUT = 60  # seconds a client should wait for the gateway itself to come up
 
 # Top-level key holding the server table in each JSON-based client file.
@@ -196,7 +199,7 @@ def _source_root() -> Path | None:
 
 
 def _package_source() -> str:
-    """``uvx --from`` source: the local path this package was installed from, or its PyPI name."""
+    """``uvx --from`` source: the local path this package was installed from, or the git repository."""
     try:
         direct_url = metadata.distribution(DISTRIBUTION).read_text("direct_url.json")
     except metadata.PackageNotFoundError:
@@ -208,7 +211,7 @@ def _package_source() -> str:
             if sys.platform == "win32" and re.match(r"^/[A-Za-z]:", path):
                 path = path[1:]
             return str(Path(path))
-    return DISTRIBUTION
+    return GIT_SOURCE
 
 
 def is_gateway_spec(spec: ServerSpec) -> bool:

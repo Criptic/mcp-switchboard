@@ -32,6 +32,9 @@ configure. Things to know:
 - **Client configs**: `install`/`import` back up every file they change to
   `~/.mcp-switchboard/backups/`. Those backups contain whatever the original files contained
   (possibly tokens of servers you imported); delete them when you no longer need them.
+- **Skills**: everything below a `skill_dirs` folder's skills (except hidden files) is readable by
+  connected agents. Upstream servers' own skills are passed on under `skill://<server>/…`; their form is
+  checked, their content is not. `serve_skills = false` turns skills off.
 - **Approvals**: in discovery mode every upstream tool is reached through `call_tool`, so
   "always allow call_tool" in a client allows every upstream tool. Use `deny_tools`, pins or
   activate mode for per-tool approval (see the README).

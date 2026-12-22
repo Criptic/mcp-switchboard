@@ -1,6 +1,6 @@
 [project]
 name = "mcp-switchboard-gateway"
-version = "0.4.0"
+version = "0.5.0"
 description = "Lazy-loading MCP gateway: agents see a tiny directory of your MCP servers and only start the ones they actually use."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -40,6 +40,7 @@ dependencies = [
     "anyio>=4.11",
     "httpx2>=2.10",
     "jsonschema>=4.20",  # already required by mcp; used directly by validation.py
+    "pyyaml>=6.0.2",  # SKILL.md frontmatter (skills.py): hosts compare it field by field
 ]
 
 [project.urls]

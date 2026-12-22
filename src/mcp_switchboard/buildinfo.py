@@ -33,5 +33,5 @@ def build_id() -> str:
 
 
 def version_string() -> str:
-    """``0.4.0 (build 1a2b3c4d5e6f)``."""
+    """``0.5.0 (build 1a2b3c4d5e6f)``."""
     return f"{__version__} (build {build_id()})"

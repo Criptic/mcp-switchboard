@@ -12,7 +12,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 from .config import ServerSpec, state_home
@@ -61,6 +61,8 @@ class ServerCatalog:
     unknown): a ``dynamic_tools`` server may have gained others at runtime, which a restart loses.
     ``resources`` / ``resource_templates`` / ``prompts`` are plain dicts with MCP wire keys (see
     ``RESOURCE_KEYS`` …); None = never listed (or the server does not advertise the capability).
+    ``skills`` are the valid ``skills/list`` entries of the upstream, with its own URIs
+    (io.modelcontextprotocol/skills); [] = none offered, None = never listed.
     """
 
     server: str
@@ -74,6 +76,7 @@ class ServerCatalog:
     resources: list[dict] | None = None
     resource_templates: list[dict] | None = None
     prompts: list[dict] | None = None
+    skills: list[dict] | None = None
 
     def runtime_tools(self) -> list[str]:
         """Cached tools that were not there right after the last start (see ``base_tools``)."""
@@ -191,6 +194,7 @@ class Catalog:
                         resources=entry.get("resources"),
                         resource_templates=entry.get("resource_templates"),
                         prompts=entry.get("prompts"),
+                        skills=entry.get("skills"),
                     )
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             servers = {}
@@ -211,6 +215,7 @@ class Catalog:
                     "resources": cat.resources,
                     "resource_templates": cat.resource_templates,
                     "prompts": cat.prompts,
+                    **({"skills": cat.skills} if cat.skills is not None else {}),
                     "tools": [asdict(tool) for tool in cat.tools],
                 }
                 for name, cat in self._servers.items()
@@ -253,12 +258,14 @@ class Catalog:
         (otherwise the recorded base set is kept). Instructions longer than ``MAX_INSTRUCTIONS``
         characters are cut with "…". ``resources`` / ``resource_templates`` / ``prompts``: dicts
         with MCP wire keys (extra keys dropped); None keeps what is cached under the same
-        fingerprint (a tools-only re-list), ``[]`` records "none".
+        fingerprint (a tools-only re-list), ``[]`` records "none". Cached skills are kept under the
+        same fingerprint, too (see ``update_skills``).
         """
         listed = {
             "resources": _clean_items(resources, RESOURCE_KEYS),
             "resource_templates": _clean_items(resource_templates, RESOURCE_TEMPLATE_KEYS),
             "prompts": _clean_items(prompts, PROMPT_KEYS),
+            "skills": None,
         }
         if instructions is not None and len(instructions) > MAX_INSTRUCTIONS:
             instructions = instructions[: MAX_INSTRUCTIONS - 1].rstrip() + "…"
@@ -275,6 +282,19 @@ class Catalog:
             self._servers[server] = ServerCatalog(
                 server, fingerprint, indexed_at, list(tools), None, instructions or None, server_info, base, **extra
             )
+
+        self._mutate(apply)
+
+    def update_skills(self, server: str, fingerprint: str, change: Callable[[list[dict]], list[dict]]) -> None:
+        """Replace the cached skills of ``server`` with ``change(current ones)`` and save.
+
+        No-op when the server's cached launch fingerprint is another one (or it is not cached).
+        """
+
+        def apply() -> None:
+            current = self._servers.get(server)
+            if current is not None and current.fingerprint == fingerprint:
+                self._servers[server] = replace(current, skills=change(list(current.skills or [])))
 
         self._mutate(apply)
 
@@ -300,6 +320,7 @@ class Catalog:
                     previous.resources,
                     previous.resource_templates,
                     previous.prompts,
+                    previous.skills,
                 )
             else:
                 self._servers[server] = ServerCatalog(server, fingerprint, 0.0, [], error)

@@ -1,7 +1,6 @@
 # mcp-switchboard
 
 [![CI](https://github.com/Criptic/mcp-switchboard/actions/workflows/ci.yml/badge.svg)](https://github.com/Criptic/mcp-switchboard/actions/workflows/ci.yml)
-[![PyPI](https://img.shields.io/pypi/v/mcp-switchboard-gateway.svg)](https://pypi.org/project/mcp-switchboard-gateway/)
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
 **One MCP server in your agent's config instead of all of them.** mcp-switchboard is a
@@ -11,7 +10,7 @@ describe and call their tools. The real MCP servers are started only when one of
 actually needed, kept warm for a while, and stopped again when idle.
 
 ```sh
-uv tool install mcp-switchboard-gateway   # provides the `mcp-switchboard` command
+uv tool install git+https://github.com/Criptic/mcp-switchboard   # provides the `mcp-switchboard` command
 mcp-switchboard init
 mcp-switchboard import --from claude --remove
 mcp-switchboard install claude
@@ -63,8 +62,8 @@ One user's measurements, from the gateway's event log and the agents' session lo
 - **Total:** loading every server's tools directly would have cost **~11.6 million tokens** at
   session start. Through the switchboard it was ~0.39 million for its own tool list plus ~0.28
   million for on-demand lookups: **~10.9 million tokens saved (94%)**.
-- **Per session:** ~56,600 tokens of tool definitions loaded directly vs **~1,600** through the
-  switchboard (97% less).
+- **Per session with all 4 servers:** ~56,600 tokens of tool definitions loaded directly vs
+  **~1,600** through the switchboard (97% less).
 - **v0.4 changes** (replayed over the same week, together with a slimmer GPU scheduler tool
   schema): **~0.4 million tokens fewer**. On-demand lookups went from ~278k to ~62k tokens,
   oversized results were trimmed by ~165k tokens, a 5 s read cache avoided ~22k tokens, there
@@ -75,24 +74,29 @@ Caveats:
 
 - Tool definitions are re-sent with every model request, so per-session counts are a floor.
 - Tokens are estimated as characters / 4.
+- The total is lower than 282 × 55,000 because many sessions ran with only 1 to 3 of the servers
+  configured.
+- One server, the GPU scheduler, made up ~43,600 of the 56,600 tokens. Its schema has since been
+  slimmed down; the same four servers now need ~21,000 tokens loaded directly.
+- The baseline is a client that loads every tool list up front. Clients with deferred tool loading
+  avoid part of it already (see [Limitations](#limitations)).
 - Idle sessions (no tool calls) are counted; direct loading would have charged them too.
 
 Measure your own setup with `mcp-switchboard bench` (see [Benchmark](#benchmark)).
 
 ## Install
 
-Python 3.12+. The PyPI distribution is named **`mcp-switchboard-gateway`** (the name
-`mcp-switchboard` on PyPI belongs to an unrelated project); the command it installs is
-`mcp-switchboard`.
+Python 3.12+. Install from this repository; the command is `mcp-switchboard`.
 
 ```sh
-uv tool install mcp-switchboard-gateway
-# or
-pipx install mcp-switchboard-gateway
-# or straight from git
 uv tool install git+https://github.com/Criptic/mcp-switchboard
+# or
+pipx install git+https://github.com/Criptic/mcp-switchboard
 mcp-switchboard --version
 ```
+
+A PyPI release is planned but **not available yet**: do not install this project from PyPI by name.
+`mcp-switchboard` there is an unrelated project.
 
 ## Quick start
 
@@ -122,7 +126,7 @@ that writes client files takes `--dry-run`.
 `mcp-switchboard` executable (e.g. `~/.local/bin/mcp-switchboard` after `uv tool install`), so
 it works without a shell, also on Windows. If the package is not installed as a tool but run from
 a source checkout, it writes `uv run --directory <checkout> mcp-switchboard serve`; otherwise
-`uvx --from mcp-switchboard-gateway mcp-switchboard serve`.
+`uvx --from git+https://github.com/Criptic/mcp-switchboard mcp-switchboard serve`.
 
 ### What `install` writes
 
@@ -177,6 +181,8 @@ breaker_cooldown = 30     # seconds it stays open (then one retry is allowed)
 usage_boost = 0.5         # score x (1 + usage_boost*log1p(successful calls)), at most x2 (0 = off)
 usage_window_days = 30    # calls counted for usage ranking and `pin top` (0 = whole log)
 peer_event_dirs = []      # other machines' mirrored event dirs: `doctor` compares their version/build
+serve_skills = true       # offer skills to clients that support them (see Skills over MCP)
+skill_dirs = []           # folders of your own skills, <dir>/<name>/SKILL.md (relative to this file)
 
 [aliases]                 # search vocabulary: a query word (or phrase) also matches its expansion
 k8s = "kubernetes"
@@ -193,6 +199,7 @@ env = { GITHUB_PERSONAL_ACCESS_TOKEN = "${GITHUB_TOKEN}" }
 # dynamic_tools = true   (tool set changes at runtime: re-list after every call)
 # validate_arguments = false   (default true: check call_tool arguments against the cached schema first)
 # read_cache_seconds = 10      (default 0 = off: reuse results of identical read-only calls this long)
+# skill = false                (default true: serve a generated skill for this server)
 
 [servers.team-tools]
 description = "Internal team tools: deployments, feature flags, on-call schedule"
@@ -381,6 +388,42 @@ Indexing also caches a server's resources, resource templates and prompts. `list
 the user for input during a call; the gateway relays the question and returns the answer (bounded
 by the call's `call_timeout`).
 
+### Skills over MCP
+
+The gateway serves [Agent Skills](https://agentskills.io/) through the MCP
+[Skills extension](https://modelcontextprotocol.io/extensions/skills/overview)
+(`io.modelcontextprotocol/skills`). Listing skills never starts a server.
+
+| skills | URI | where they come from |
+|---|---|---|
+| generated | `skill://switchboard/<server>/SKILL.md` | one per server: its description, how to reach it through the meta-tools, cached usage notes and tool list |
+| your own | `skill://switchboard-local/<name>/…` | every `<dir>/<name>/SKILL.md` below a `settings.skill_dirs` folder, with all files next to it |
+| upstream | `skill://<server>/…` | skills a server publishes itself; cached when it is indexed, files are read from it (starting it if needed) |
+
+```toml
+[settings]
+skill_dirs = ["~/agent-skills"]   # relative paths start at the config file's folder
+# serve_skills = false            # turns all skills off
+
+[servers.github]
+skill = false                     # hides only the generated skill; the server's own skills stay
+```
+
+- Skills that break the [format](https://agentskills.io/specification) or the extension's limits
+  (512 files, 16 MiB per skill) are left out, with the reason in `logs/gateway.log`. The folder name
+  must equal the skill's `name`; hidden files are not served.
+- **Clients.** Only clients that speak MCP 2026-07-28 and support the extension load the skills
+  natively. In Claude Code these are, per
+  [its docs](https://code.claude.com/docs/en/mcp#use-skills-from-mcp-servers), interactive sessions of
+  v2.1.331 or later (not `claude -p`), with up to 100 skills shown per server; Team and
+  Enterprise plans and cloud providers must turn MCP skills on first. For all other clients
+  nothing changes: `list_servers` shows how many skills a server publishes, `list_resources(server)`
+  lists them, and `read_resource` reads them (`server = "switchboard"` for generated and your own ones).
+- Upstream skills appear once their server was started or indexed by 0.5.0 or later. After an
+  upgrade, run `mcp-switchboard index --force` to see them right away.
+- A skill is instructions for the agent, written by whoever runs that server. The gateway checks their
+  form, not their content; connect only servers you trust.
+
 ### Activate mode
 
 With `expose = "activate"` the gateway also offers `activate_server(server)` and
@@ -405,7 +448,8 @@ and their latency, idle stops, crashes, failed starts.
 - **What:** one JSON object per line, schema `v: 1`: `gateway_start`/`gateway_stop`,
   `upstream_start`, `upstream_start_failed`, `upstream_stop` (with `reason`), `tools_changed`,
   `meta` (the discovery meta-tools), `call` (`server`, `tool`, `args_digest`, `duration_ms`,
-  `cold_start`, `is_error`, `error_kind`, …), `config_reload` and more. The schema and the
+  `cold_start`, `is_error`, `error_kind`, …), `skills_list`/`skill_get`/`skill_read`,
+  `config_reload` and more. The schema and the
   `args_digest` algorithm (with test vectors) are specified in [DESIGN.md](DESIGN.md#a-event-log-for-external-monitoring-tools--schema-v1),
   together with how to link agent session logs to gateway events.
 - **Privacy:** no results are logged and arguments only as a short redacted preview: values of

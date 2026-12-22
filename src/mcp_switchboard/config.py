@@ -152,6 +152,7 @@ class ServerSpec:
     dynamic_tools: bool = False  # tool set changes at runtime: re-list after every call
     validate_arguments: bool = True  # check call_tool arguments against the cached inputSchema first
     read_cache_seconds: float = 0  # reuse results of identical readOnlyHint calls this long (0 = off)
+    skill: bool = True  # serve a synthesized skill://switchboard/<name>/SKILL.md for this server
 
     def __post_init__(self) -> None:
         # Normalise sequences/mappings so specs are immutable whatever callers pass in.
@@ -227,6 +228,8 @@ class Settings:
     usage_boost: float = 0.5  # search: score x (1 + usage_boost * log1p(call count)), capped at x2
     usage_window_days: int = 30  # 0 = whole event log
     peer_event_dirs: tuple[str, ...] = ()  # other machines' mirrored event dirs (doctor compares builds)
+    serve_skills: bool = True  # serve skills (io.modelcontextprotocol/skills) to 2026-07-28 clients
+    skill_dirs: tuple[str, ...] = ()  # folders whose <name>/SKILL.md sub-folders are served verbatim
 
 
 def split_pin(pin: str, servers: Iterable[str]) -> tuple[str, str | None] | None:
@@ -299,12 +302,12 @@ _SETTINGS_KEYS = (
     "idle_timeout", "startup_timeout", "call_timeout", "expose", "max_running",
     "events", "event_retention_days", "forward_instructions", "result_budget_bytes",
     "spool_ttl_hours", "detach_max", "breaker_failures", "breaker_cooldown", "usage_boost",
-    "usage_window_days", "peer_event_dirs",
+    "usage_window_days", "peer_event_dirs", "serve_skills", "skill_dirs",
 )  # fmt: skip
 _SERVER_KEYS = (
     "description", "tags", "transport", "command", "args", "env", "cwd", "url", "headers",
     "idle_timeout", "startup_timeout", "call_timeout", "keep_alive", "enabled",
-    "allow_tools", "deny_tools", "dynamic_tools", "validate_arguments", "read_cache_seconds",
+    "allow_tools", "deny_tools", "dynamic_tools", "validate_arguments", "read_cache_seconds", "skill",
 )  # fmt: skip
 _PROFILE_KEYS = ("servers", "pin")
 _TOP_KEYS = ("pin", "settings", "servers", "profiles", "aliases")
@@ -390,7 +393,7 @@ def _parse_settings(data: Any) -> Settings:
             if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
                 raise ConfigError(f"settings.{key}: expected {what}")
             kwargs[key] = value
-    for key in ("events", "forward_instructions"):
+    for key in ("events", "forward_instructions", "serve_skills"):
         if key in table:
             kwargs[key] = _bool(table[key], f"settings.{key}")
     for key in ("spool_ttl_hours", "breaker_cooldown"):
@@ -400,6 +403,8 @@ def _parse_settings(data: Any) -> Settings:
         kwargs["usage_boost"] = _number(table["usage_boost"], "settings.usage_boost", positive=False)
     if "peer_event_dirs" in table:
         kwargs["peer_event_dirs"] = _str_list(table["peer_event_dirs"], "settings.peer_event_dirs")
+    if "skill_dirs" in table:
+        kwargs["skill_dirs"] = _str_list(table["skill_dirs"], "settings.skill_dirs")
     return Settings(**kwargs)
 
 
@@ -425,6 +430,7 @@ def _parse_server(name: str, data: Any) -> ServerSpec:
         "deny_tools": _str_list,
         "dynamic_tools": _bool,
         "validate_arguments": _bool,
+        "skill": _bool,
     }
     kwargs: dict[str, Any] = {
         key: parse(table[key], f"{where}.{key}") for key, parse in parsers.items() if key in table
@@ -568,7 +574,7 @@ def server_to_toml_table(spec: ServerSpec) -> dict:
         table["headers"] = dict(spec.headers)
     for key in (
         *TIMEOUT_FIELDS, "keep_alive", "enabled", "allow_tools", "deny_tools", "dynamic_tools",
-        "validate_arguments", "read_cache_seconds",
+        "validate_arguments", "read_cache_seconds", "skill",
     ):  # fmt: skip
         value = getattr(spec, key)
         if value != getattr(defaults, key):

@@ -64,18 +64,20 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.dispatcher import ProgressFnT
 from mcp.shared.exceptions import MCPError
 from mcp.shared.message import SessionMessage
+from pydantic import TypeAdapter
 
 from . import __version__
 from .catalog import Catalog, ToolEntry
 from .config import Config, ConfigError, ServerSpec, state_home
 from .events import MAX_ERROR_CHARS, EventLog, clip, scrub_text
+from .skills import EXTENSION as SKILLS_EXTENSION, SKILL_TTL_MS, check_upstream_entry, usable_upstream_skills
 
 logger = logging.getLogger(__name__)
 # Lifecycle times use time.perf_counter: time.monotonic ticks only every 15.6 ms on Windows,
 # which ties the least-recently-used order of servers used within one tick.
 
 Status = Literal["stopped", "starting", "running", "failed"]
-StartReason = Literal["call", "describe", "search", "index", "activate"]
+StartReason = Literal["call", "describe", "search", "index", "activate", "skill"]
 StopReason = Literal["idle", "evicted", "shutdown", "crash", "manual", "timeout", "config"]
 ErrorKind = Literal[
     "upstream_error", "start_failed", "timeout", "denied", "unknown_tool", "crash", "rejected", "breaker_open",
@@ -95,6 +97,11 @@ SETTLE_POLL_INTERVAL = 0.02
 GROUP_KILL_GRACE = 2.0  # POSIX: SIGTERM to a stopped upstream's process group, then SIGKILL after this
 GROUP_POLL_INTERVAL = 0.02
 CLIENT_INFO = types.Implementation(name="mcp-switchboard", version=__version__)
+MAX_SKILL_PAGES = 100  # bound for paging through an upstream's skills/list
+SKILLS_LIST_TIMEOUT = 3.0  # total bound for listing an upstream's skills (it delays the start)
+SKILLS_RETRY = 600.0  # an upstream whose skills/list timed out is not asked again this long
+_RAW_RESULT: TypeAdapter[dict[str, Any]] = TypeAdapter(dict[str, Any])
+_RawRequest = types.Request[dict[str, Any] | None, str]
 
 
 class UpstreamError(Exception):
@@ -194,6 +201,8 @@ class _Connection:
     index_lock: anyio.Lock = field(default_factory=anyio.Lock)
     stop_reason: StopReason | None = None
     tools_fetched_at: float = -math.inf
+    skills_lock: anyio.Lock = field(default_factory=anyio.Lock)
+    skills_listed_at: float = -math.inf  # last skills/list attempt
     auth_status: int | None = None  # HTTP 401/403 seen from a remote upstream
     calls_waiting: list[_CallWaiter] = field(default_factory=list)  # tools/call requests awaiting replies
 
@@ -219,6 +228,7 @@ class _Upstream:
     start_failed: bool = False
     failures: int = 0  # consecutive failed starts
     breaker_until: float | None = None  # monotonic end of the open breaker's cooldown (None = closed)
+    skills_retry_at: float = 0.0  # no skills/list before this: it timed out (inf: it killed the server)
 
 
 class UpstreamManager:
@@ -312,6 +322,7 @@ class UpstreamManager:
             conn.in_flight += 1  # keeps the idle reaper and max_running eviction away
             try:
                 await self._index(up, conn)
+                await self._index_skills(up, conn)
             except MCPError as exc:
                 raise UpstreamError(f"Listing the tools of {server!r} failed: {exc.error.message}") from None
             finally:
@@ -415,9 +426,82 @@ class UpstreamManager:
             conn.in_flight -= 1
             up.last_used = time.perf_counter()
 
-    async def read_resource(self, server: str, uri: str) -> types.ReadResourceResult:
+    async def read_resource(self, server: str, uri: str, *, reason: StartReason = "call") -> types.ReadResourceResult:
         """Proxy one ``resources/read`` to ``server``, starting it if needed."""
-        return await self._request(server, f"reading {uri!r}", lambda session: session.read_resource(uri))
+        return await self._request(
+            server, f"reading {uri!r}", lambda session: session.read_resource(uri), reason=reason
+        )
+
+    async def get_skill_if_running(self, server: str, uri: str) -> dict[str, Any] | None:
+        """The upstream's live ``skills/get`` entry for ``uri`` when ``server`` is running and serves
+        skills; None when only the cached entry is available (never starts the server).
+
+        The catalog follows the answer. Raises ``UpstreamError`` when the upstream says it does not
+        serve that skill (any more).
+        """
+        up = self._upstreams.get(server)
+        conn = self._skills_connection(up)
+        if up is None or conn is None or conn.session is None:
+            return None
+        conn.in_flight += 1
+        try:
+            with anyio.fail_after(SKILLS_LIST_TIMEOUT):
+                result = await _raw_request(conn.session, "skills/get", {"uri": uri})
+            skill = result.get("skill")
+            if (why := check_upstream_entry(skill)) is not None or skill["uri"] != uri:
+                logger.warning("live skills/get %s on %s ignored: %s", uri, server, why or "another skill's entry")
+                return None
+        except MCPError as exc:
+            if exc.error.code != types.INVALID_PARAMS:
+                logger.info("live skills/get %s on %s failed; serving the cached entry", uri, server, exc_info=True)
+                return None
+            skill = None  # gone
+        except Exception:
+            logger.info("live skills/get %s on %s failed; serving the cached entry", uri, server, exc_info=True)
+            return None
+        finally:
+            conn.in_flight -= 1
+
+        def merge(skills: list[dict]) -> list[dict]:  # this entry replaced (or dropped), the others kept
+            merged = (skill if entry.get("uri") == uri else entry for entry in skills)
+            return [entry for entry in merged if entry is not None]
+
+        cached = self._cached_skills(up)
+        if merge(cached) != cached:
+            await self._persist(self._catalog.update_skills, server, up.spec.fingerprint(), merge)
+        if skill is None:
+            raise UpstreamError(f"Server {server!r} does not serve the skill {uri!r} any more.", "rejected")
+        return skill
+
+    async def refresh_skills(self, server: str) -> None:
+        """Re-list a *running* server's skills into the catalog; bounded, never raises, never starts it."""
+        up = self._upstreams.get(server)
+        if up is not None and (conn := self._skills_connection(up)) is not None:
+            conn.in_flight += 1
+            try:
+                await self._index_skills(up, conn)
+            finally:
+                conn.in_flight -= 1
+
+    def refresh_stale_skills(self) -> None:
+        """Re-list, in the background, the skills of running servers last listed over a TTL ago."""
+        for name, up in self._upstreams.items():
+            conn = self._skills_connection(up)
+            if conn is not None and time.perf_counter() - conn.skills_listed_at > SKILL_TTL_MS / 1000:
+                conn.skills_listed_at = time.perf_counter()  # now, so that nobody else starts one, too
+                self.start_background(functools.partial(self.refresh_skills, name), name=f"skills of {name}")
+
+    @staticmethod
+    def _skills_connection(up: _Upstream | None) -> _Connection | None:
+        """The ready connection of an upstream that offers skills, else None."""
+        conn = up.conn if up is not None else None
+        if conn is None or not conn.usable or not conn.ready.is_set() or conn.session is None:
+            return None
+        return conn if _offers_skills(conn.session) else None
+
+    def _cached_skills(self, up: _Upstream) -> list[dict[str, Any]]:
+        cached = self._catalog.get(up.spec.name)
+        return list(cached.skills or []) if cached is not None and cached.fingerprint == up.spec.fingerprint() else []
 
     async def get_prompt(
         self, server: str, prompt: str, arguments: dict[str, str] | None = None
@@ -427,10 +511,17 @@ class UpstreamManager:
             server, f"getting prompt {prompt!r}", lambda session: session.get_prompt(prompt, arguments)
         )
 
-    async def _request(self, server: str, what: str, send: Callable[[ClientSession], Awaitable[Any]]) -> Any:
+    async def _request(
+        self,
+        server: str,
+        what: str,
+        send: Callable[[ClientSession], Awaitable[Any]],
+        *,
+        reason: StartReason = "call",
+    ) -> Any:
         """Send one non-tool request on ``server``'s session, with call_timeout and readable errors."""
         up = self._upstream(server)
-        conn = await self._acquire(up, "call")
+        conn = await self._acquire(up, reason)
         assert conn.session is not None
         timeout = self._config.effective(up.spec, "call_timeout")
         conn.in_flight += 1
@@ -485,6 +576,7 @@ class UpstreamManager:
             up.spec = spec
             if relaunch:  # a new launch: earlier start failures say nothing about it
                 up.failures, up.breaker_until, up.start_failed, up.last_error = 0, None, False, None
+                up.skills_retry_at = 0.0
                 if up.conn is not None:
                     stopping.append((name, up.conn))
         for name, conn in stopping:
@@ -680,6 +772,7 @@ class UpstreamManager:
             await session.initialize()
             conn.session = session
             diff = await self._index(up, conn)
+            await self._index_skills(up, conn)
             conn.scope.deadline = math.inf
             conn.ready_at = up.last_used = time.perf_counter()  # idle time counts from readiness, not from launch
             conn.launch.startup_ms = _ms_since(conn.launched_at)
@@ -824,6 +917,49 @@ class UpstreamManager:
             )
         return diff
 
+    async def _index_skills(self, up: _Upstream, conn: _Connection) -> None:
+        """List the upstream's skills into the catalog. Bounded and never raises: the tools, which are
+        cached by now, matter more.
+
+        Skipped with ``serve_skills = false``. An upstream that does not answer in time is left alone
+        for ``SKILLS_RETRY`` seconds; one that died from the request is not asked again (its restart,
+        by ``_acquire``, then succeeds).
+        """
+        session = conn.session
+        assert session is not None
+        if not self._config.settings.serve_skills:
+            return
+        name, fingerprint = up.spec.name, up.spec.fingerprint()
+        async with conn.skills_lock:
+            started = time.perf_counter()
+            skills: list[dict[str, Any]] = []
+            offered = _offers_skills(session)
+            if offered:
+                if started < up.skills_retry_at:
+                    return
+                conn.skills_listed_at = started
+                limit = SKILLS_LIST_TIMEOUT
+                if not conn.ready.is_set():  # leave the start enough of its startup_timeout
+                    limit = min(limit, max(0.0, conn.scope.deadline - anyio.current_time()) / 2)
+                try:
+                    with anyio.fail_after(limit):
+                        skills = usable_upstream_skills(name, await _list_skills(session))
+                except Exception as exc:
+                    if isinstance(exc, TimeoutError):
+                        up.skills_retry_at = started + SKILLS_RETRY
+                    elif conn.lost:
+                        up.skills_retry_at = math.inf
+                    logger.warning("listing the skills of %s failed: %s", name, _describe(exc))
+                    return
+            cached = self._catalog.get(name)
+            before = cached.skills if cached is not None and cached.fingerprint == fingerprint else None
+            if skills == before or not (skills or before or offered):
+                return
+            await self._persist(self._catalog.update_skills, name, fingerprint, lambda _old: skills)
+        names = [s["frontmatter"]["name"] for s in skills]
+        if skills or before:
+            self._events.emit("skills_indexed", server=name, skill_count=len(skills), skills=names[:50])
+
     async def _persist(self, write: Callable[..., None], *args: Any) -> None:
         """Run a catalog write on a worker thread; a failure is logged, never raised.
 
@@ -875,6 +1011,38 @@ async def _list_pages(fetch: Callable[[types.PaginatedRequestParams | None], Awa
 def _compact(model: Any, fields: dict[str, str]) -> dict[str, Any]:
     """``{json name: value}`` of the given attributes, leaving out None."""
     return {key: value for key, attr in fields.items() if (value := getattr(model, attr, None)) is not None}
+
+
+def _offers_skills(session: ClientSession) -> bool:
+    """The upstream declared io.modelcontextprotocol/skills (``extensions``, or ``experimental`` as
+    some handshake-era servers do)."""
+    caps = session.server_capabilities
+    if caps is None:
+        return False
+    return SKILLS_EXTENSION in (caps.extensions or {}) or SKILLS_EXTENSION in (caps.experimental or {})
+
+
+async def _raw_request(session: ClientSession, method: str, params: dict[str, Any] | None) -> dict[str, Any]:
+    """An extension request the SDK has no typed method for; returns the raw result dict."""
+    request = _RawRequest(method=method, params=params)  # a plain Request would drop unknown params
+    return await session.send_request(request, _RAW_RESULT)
+
+
+async def _list_skills(session: ClientSession) -> list[Any]:
+    """Every entry of an upstream's paginated ``skills/list`` (unchecked)."""
+    skills: list[Any] = []
+    cursor: str | None = None
+    for _ in range(MAX_SKILL_PAGES):
+        page = await _raw_request(session, "skills/list", {"cursor": cursor} if cursor else None)
+        items = page.get("skills")
+        if not isinstance(items, list):
+            raise ValueError("skills/list result has no 'skills' list")
+        skills.extend(items)
+        cursor = page.get("nextCursor")
+        if not isinstance(cursor, str) or not cursor:
+            return skills
+    logger.warning("skills/list kept paging past %d pages; using what was listed", MAX_SKILL_PAGES)
+    return skills
 
 
 async def _list_extras(server: str, session: ClientSession) -> dict[str, list[dict[str, Any]] | None]:

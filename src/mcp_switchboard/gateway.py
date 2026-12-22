@@ -28,6 +28,7 @@ server's ``wait*`` tool.
 from __future__ import annotations
 
 import atexit
+import base64
 import contextvars
 import functools
 import json
@@ -63,6 +64,7 @@ from mcp.server.subscriptions import (
     ToolsListChanged,
 )
 from mcp.shared.dispatcher import ProgressFnT
+from mcp.shared.exceptions import MCPError
 from mcp.shared.message import ServerMessageMetadata
 from mcp_types.version import MODERN_PROTOCOL_VERSIONS
 
@@ -84,6 +86,23 @@ from .events import (
     scrub_text,
     secret_values,
     with_call_meta,
+)
+from .skills import (
+    CACHE_SCOPE,
+    EXTENSION as SKILLS_EXTENSION,
+    SKILL_TTL_MS,
+    Generated,
+    LocalFile,
+    LocalSkills,
+    SkillIndex,
+    Source,
+    Upstream,
+    build_index,
+    digest,
+    entry_for_upstream,
+    gateway_uri,
+    skill_count,
+    upstream_skills,
 )
 from .spool import (
     PageRangeError,
@@ -119,6 +138,7 @@ READ_CACHE_MAX_BYTES = 256 * 1024  # larger results are not cached
 POLL_WINDOW = 120.0  # seconds: the same read-only call this often within the window is polling
 POLL_HINT_CALLS = 5
 POLL_KEYS_MAX = 512
+SKILLS_PAGE_SIZE = 50  # skills/list entries per page
 
 _READ_ONLY = types.ToolAnnotations(read_only_hint=True)
 _SERVER_ARG = {"server": {"type": "string", "description": "Server name, e.g. from list_servers or search_tools."}}
@@ -333,6 +353,24 @@ def _config_signature(path: Path | None) -> tuple[int, int] | None:
     return st.st_mtime_ns, st.st_size
 
 
+def _served_uri(source: Upstream, returned: str, *, requested: str) -> str:
+    """Gateway URI of content an upstream returned: always inside that upstream's own namespace, whatever
+    URI it claims."""
+    return requested if returned == source.uri else gateway_uri(source.server, returned) or requested
+
+
+def _digest_differs(index: SkillIndex, item: types.TextResourceContents | types.BlobResourceContents) -> bool:
+    """The bytes read are not the ones the served skill entry lists."""
+    if (listed := index.digests.get(item.uri)) is None:
+        return False
+    try:
+        text = isinstance(item, types.TextResourceContents)
+        data = item.text.encode("utf-8") if text else base64.b64decode(item.blob)
+    except ValueError:  # malformed base64
+        return True
+    return digest(data) != listed
+
+
 def _native_tool(name: str, entry: ToolEntry) -> types.Tool:
     """An upstream tool as listed natively (as ``name``) in activate mode."""
     annotations = types.ToolAnnotations.model_validate(entry.annotations) if entry.annotations else None
@@ -349,12 +387,46 @@ def _native_tool(name: str, entry: ToolEntry) -> types.Tool:
 # --------------------------------------------------------------------------- the gateway
 
 
-class _GatewayServer(Server[Any]):
-    """Lowlevel ``Server`` whose default init options advertise ``tools.listChanged`` when it can change."""
+class _GetSkillParams(types.RequestParams):
+    """``skills/get`` params (io.modelcontextprotocol/skills)."""
 
-    def __init__(self, *args: Any, tools_changed: bool, **kwargs: Any) -> None:
+    uri: str
+
+
+class _GatewayServer(Server[Any]):
+    """Lowlevel ``Server`` whose default init options advertise ``tools.listChanged`` when it can change.
+
+    Skills (and the ``resources`` capability their files need) are advertised only to 2026-07-28+
+    connections (``server/discover``): the handshake-era capabilities stay exactly as before, so
+    clients without skills support see no change.
+    """
+
+    def __init__(
+        self, *args: Any, tools_changed: bool, skills_enabled: Callable[[], bool], **kwargs: Any
+    ) -> None:
         super().__init__(*args, **kwargs)
         self._tools_changed = tools_changed
+        self._skills_enabled = skills_enabled
+
+    def get_capabilities(
+        self,
+        notification_options: NotificationOptions | None = None,
+        experimental_capabilities: dict[str, dict[str, Any]] | None = None,
+        extensions: dict[str, dict[str, Any]] | None = None,
+        *,
+        protocol_version: str | None = None,
+    ) -> types.ServerCapabilities:
+        caps = super().get_capabilities(
+            notification_options, experimental_capabilities, extensions, protocol_version=protocol_version
+        )
+        if protocol_version in MODERN_PROTOCOL_VERSIONS and self._skills_enabled():
+            return caps.model_copy(
+                update={
+                    "resources": types.ResourcesCapability(),  # read-only: no subscribe / listChanged
+                    "extensions": {**(caps.extensions or {}), SKILLS_EXTENSION: {}},
+                }
+            )
+        return caps.model_copy(update={"resources": None})  # the resource handlers serve skills only
 
     def create_initialization_options(
         self,
@@ -461,6 +533,8 @@ class Gateway:
         self._config_sig = _config_signature(config.path) if self._watch_config else None
         self._config_error: str | None = None  # why the last reload failed (the running config stays)
         self._reload_lock = anyio.Lock()
+        self._local_skills = LocalSkills()
+        self.skills_page_size = SKILLS_PAGE_SIZE
         manager.elicitation_handler = self._relay_elicitation
         self._meta_tools, self._handlers = self._define_meta_tools()
         # Discovery mode's tool list never changes: pins resolve once, against the cache at startup.
@@ -475,8 +549,14 @@ class Gateway:
             on_list_tools=self._on_list_tools,
             on_call_tool=self._on_call_tool,
             on_subscriptions_listen=ListenHandler(self._bus) if self._activate_mode else None,
+            on_list_resources=self._on_list_resources,
+            on_list_resource_templates=self._on_list_resource_templates,
+            on_read_resource=self._on_read_resource,
             tools_changed=self._activate_mode,
+            skills_enabled=lambda: self._config.settings.serve_skills,
         )
+        self.server.add_request_handler("skills/list", types.PaginatedRequestParams, self._on_skills_list)
+        self.server.add_request_handler("skills/get", _GetSkillParams, self._on_skills_get)
 
     async def upstream_tools_changed(self, server: str) -> None:
         """``UpstreamManager.on_tools_changed`` hook: re-announce the list if ``server`` is active or pinned."""
@@ -532,6 +612,169 @@ class Gateway:
             f"Unknown tool {name!r}.{_did_you_mean(name, options)} "
             "Upstream tools are run with call_tool(server, tool, arguments)."
         )
+
+    # ------------------------------------------------------------------ skills (io.modelcontextprotocol/skills)
+
+    def _skill_index(self) -> SkillIndex:
+        """Everything served as skills right now: from config, catalog and skill_dirs (never starts upstreams)."""
+        return build_index(self._config, self._catalog, self._local_skills)
+
+    async def _skills_request(self, ctx: ServerRequestContext[Any]) -> None:
+        """Preamble of every skill/resource handler: "method not found" where they are not advertised
+        (handshake-era connections, ``serve_skills = false``), as in versions without skills."""
+        self._note_client(ctx.session)
+        await self.check_config()
+        if ctx.protocol_version not in MODERN_PROTOCOL_VERSIONS or not self._config.settings.serve_skills:
+            raise MCPError(code=types.METHOD_NOT_FOUND, message="Method not found")
+
+    async def _on_skills_list(
+        self, ctx: ServerRequestContext[Any], params: types.PaginatedRequestParams
+    ) -> dict[str, Any]:
+        await self._skills_request(ctx)
+        started = time.perf_counter()
+        index = await anyio.to_thread.run_sync(self._skill_index)  # local dirs: file I/O
+        entries = index.entries
+        cursor = params.cursor
+        try:
+            offset = int(cursor) if cursor else 0
+            if offset < 0 or offset > len(entries):
+                raise ValueError
+        except ValueError:
+            raise MCPError(code=types.INVALID_PARAMS, message=f"Invalid cursor: {cursor!r}") from None
+        end = offset + self.skills_page_size
+        result: dict[str, Any] = {
+            "resultType": "complete",
+            "skills": entries[offset:end],
+            "ttlMs": SKILL_TTL_MS,
+            "cacheScope": CACHE_SCOPE,
+        }
+        if end < len(entries):
+            result["nextCursor"] = str(end)
+        self._events.emit(
+            "skills_list",
+            skill_count=len(result["skills"]),
+            total=len(entries),
+            page=offset // self.skills_page_size + 1,
+            sources=index.counts(),
+            upstreams=sorted({r.server for r in index.records if r.source == "upstream" and r.server}),
+            duration_ms=round((time.perf_counter() - started) * 1000),
+        )
+        self._manager.refresh_stale_skills()  # for the next listing; this one never waits for an upstream
+        return result
+
+    async def _on_skills_get(self, ctx: ServerRequestContext[Any], params: _GetSkillParams) -> dict[str, Any]:
+        await self._skills_request(ctx)
+        index = await anyio.to_thread.run_sync(self._skill_index)
+        record = index.skill(params.uri)
+        entry, live = (record.entry if record is not None else None), False
+        if record is not None and record.source == "upstream" and record.server and record.upstream_uri:
+            try:
+                fresh = await self._manager.get_skill_if_running(record.server, record.upstream_uri)
+            except UpstreamError:  # the upstream dropped it
+                entry = None
+            else:
+                if fresh is not None and (rewritten := entry_for_upstream(record.server, fresh)) is not None:
+                    entry, live = rewritten, True
+        if record is None or entry is None:
+            server = record.server if record is not None else None
+            source = record.source if record is not None else None
+            self._events.emit(
+                "skill_get", server=server, uri=clip(params.uri, MAX_QUERY_CHARS), source=source, is_error=True
+            )
+            raise MCPError(code=types.INVALID_PARAMS, message=f"Unknown skill: {params.uri}")
+        self._events.emit(
+            "skill_get", server=record.server, uri=params.uri, source=record.source, live=live, is_error=False
+        )
+        return {"resultType": "complete", "skill": entry, "ttlMs": SKILL_TTL_MS, "cacheScope": CACHE_SCOPE}
+
+    async def _on_list_resources(
+        self, ctx: ServerRequestContext[Any], params: types.PaginatedRequestParams | None
+    ) -> types.ListResourcesResult:
+        """The SKILL.md of every served skill (the only resources the gateway itself serves)."""
+        await self._skills_request(ctx)
+        index = await anyio.to_thread.run_sync(self._skill_index)
+        resources = [
+            types.Resource(
+                uri=entry["uri"],
+                name=entry["frontmatter"]["name"],
+                description=entry["frontmatter"]["description"],
+                mime_type="text/markdown",
+            )
+            for entry in index.entries
+        ]
+        return types.ListResourcesResult(resources=resources, ttl_ms=SKILL_TTL_MS, cache_scope=CACHE_SCOPE)
+
+    async def _on_list_resource_templates(
+        self, ctx: ServerRequestContext[Any], params: types.PaginatedRequestParams | None
+    ) -> types.ListResourceTemplatesResult:
+        await self._skills_request(ctx)
+        return types.ListResourceTemplatesResult(resource_templates=[], ttl_ms=SKILL_TTL_MS, cache_scope=CACHE_SCOPE)
+
+    async def _on_read_resource(
+        self, ctx: ServerRequestContext[Any], params: types.ReadResourceRequestParams
+    ) -> types.ReadResourceResult:
+        await self._skills_request(ctx)
+        uri = str(params.uri)
+        index = await anyio.to_thread.run_sync(self._skill_index)
+        source = index.resolve(uri)
+        if source is None:
+            self._events.emit("skill_read", server=None, uri=clip(uri, MAX_QUERY_CHARS), source=None, via="resources/read",
+                              is_error=True, error="unknown resource")  # fmt: skip
+            raise MCPError(code=types.INVALID_PARAMS, message=f"Unknown resource: {uri}")
+        contents = await self._read_skill_file(index, uri, source, via="resources/read")
+        return types.ReadResourceResult(contents=contents, ttl_ms=SKILL_TTL_MS, cache_scope=CACHE_SCOPE)
+
+    async def _read_skill_file(
+        self, index: SkillIndex, uri: str, source: Source, *, via: str
+    ) -> list[types.TextResourceContents | types.BlobResourceContents]:
+        """Bytes of one served skill file; an upstream's file starts that upstream (lazily). Emits ``skill_read``."""
+        started = time.perf_counter()
+        server = source.server if isinstance(source, Upstream) else None
+        kind = "upstream" if server else ("synthesized" if isinstance(source, Generated) else "local")
+        cold = server is not None and self._manager.status(server) != "running"
+        fields: dict[str, Any] = {"server": server, "uri": uri, "source": kind, "via": via}
+        if server:
+            fields["upstream_uri"] = source.uri  # type: ignore[union-attr]
+            fields["cold_start"] = cold
+        try:
+            if isinstance(source, Upstream):
+                try:
+                    read = await self._manager.read_resource(source.server, source.uri, reason="skill")
+                except UpstreamError as exc:
+                    code = types.INVALID_PARAMS if exc.kind == "rejected" else types.INTERNAL_ERROR
+                    raise MCPError(code=code, message=str(exc)) from None
+                contents = [
+                    item.model_copy(update={"uri": _served_uri(source, item.uri, requested=uri)})
+                    for item in read.contents
+                ]
+                if any(_digest_differs(index, item) for item in contents):
+                    # Changed since it was listed: the host now asks skills/get or skills/list for the new digest.
+                    await self._manager.refresh_skills(source.server)
+            else:
+                if isinstance(source, Generated):
+                    data, mime = source.data, source.mime
+                else:
+                    assert isinstance(source, LocalFile)
+                    try:
+                        data = await anyio.to_thread.run_sync(source.path.read_bytes)
+                    except OSError as exc:  # its text names the local path: that stays in the log
+                        logger.warning("cannot read skill file %s: %s", uri, exc)
+                        raise MCPError(code=types.INTERNAL_ERROR, message=f"Cannot read {uri}") from None
+                    mime = source.mime
+                try:
+                    contents = [types.TextResourceContents(uri=uri, mime_type=mime, text=data.decode("utf-8"))]
+                except UnicodeDecodeError:
+                    blob = base64.b64encode(data).decode("ascii")
+                    contents = [types.BlobResourceContents(uri=uri, mime_type=mime, blob=blob)]
+        except MCPError as exc:
+            self._events.emit("skill_read", **fields, duration_ms=round((time.perf_counter() - started) * 1000),
+                              is_error=True, error=clip(scrub_text(exc.error.message), MAX_ERROR_CHARS))  # fmt: skip
+            raise
+        size = sum(len(c.text.encode("utf-8")) if isinstance(c, types.TextResourceContents) else len(c.blob) * 3 // 4
+                   for c in contents)  # fmt: skip
+        self._events.emit("skill_read", **fields, bytes=size, duration_ms=round((time.perf_counter() - started) * 1000),
+                          is_error=False)  # fmt: skip
+        return contents
 
     def _note_client(self, session: ServerSession) -> None:
         """Record the client's name/version (from its initialize request) for the event log."""
@@ -1123,6 +1366,8 @@ class Gateway:
                     row["has_resources"] = True
                 if prompts:
                     row["has_prompts"] = True
+                if self._config.settings.serve_skills and (skills := skill_count(self._catalog, spec)):
+                    row["skills"] = skills  # published by the upstream (io.modelcontextprotocol/skills)
             if (retry_in := self._manager.breaker(name)) is not None:
                 row["breaker"] = "open"
                 row["retry_in_s"] = math.ceil(retry_in)
@@ -1262,12 +1507,20 @@ class Gateway:
         server = _required_str(args, "server")
         self._spec(server)
         await self._manager.list_tools(server, reason="describe")  # indexes (and lists resources) lazily
-        resources, templates, prompts = _extras(self._catalog.get(server))
+        cached = self._catalog.get(server)
+        resources, templates, prompts = _extras(cached)
         payload: dict[str, Any] = {"server": server}
         for key, items in (("resources", resources), ("resource_templates", templates), ("prompts", prompts)):
             if items is not None:
                 payload[key] = items
-        count = len(resources or []) + len(templates or []) + len(prompts or [])
+        skills = [
+            {"name": s["frontmatter"]["name"], "description": s["frontmatter"].get("description"), "uri": s["uri"]}
+            for s in (upstream_skills(server, cached) if self._config.settings.serve_skills else [])
+        ]
+        self._manager.refresh_stale_skills()
+        if skills:
+            payload["skills"] = skills  # each skill's SKILL.md; read it (and its files) with read_resource
+        count = len(resources or []) + len(templates or []) + len(prompts or []) + len(skills)
         if count:
             payload["hint"] = (
                 "read_resource(server, uri) reads a resource; get_prompt(server, prompt, arguments) renders a prompt."
@@ -1279,12 +1532,30 @@ class Gateway:
     async def _read_resource(self, args: dict[str, Any]) -> tuple[types.CallToolResult, int]:
         server = _required_str(args, "server")
         uri = _required_str(args, "uri")
-        self._spec(server)
-        read = await self._manager.read_resource(server, uri)
-        result = types.CallToolResult(content=[_content_block(item) for item in read.contents])
+        gateway_source: Source | None = None
+        index: SkillIndex | None = None
+        if uri.startswith("skill://") and self._config.settings.serve_skills:
+            # The gateway's own skill URIs (server "switchboard", or the upstream that owns a
+            # passed-through skill): served like resources/read, for clients without native skills.
+            index = await anyio.to_thread.run_sync(self._skill_index)
+            found = index.resolve(uri)
+            owner = found.server if isinstance(found, Upstream) else SERVER_NAME
+            if found is not None and server in (owner, SERVER_NAME):
+                gateway_source = found
+        if gateway_source is not None and index is not None:
+            try:
+                contents = await self._read_skill_file(index, uri, gateway_source, via="read_resource")
+            except MCPError as exc:
+                raise _ToolError(exc.error.message, "upstream_error") from None
+        else:
+            if server == SERVER_NAME and server not in self._config.servers:
+                raise _ToolError(f"Unknown switchboard skill URI {uri!r} (skill URIs start with skill://switchboard/).")
+            self._spec(server)
+            contents = list((await self._manager.read_resource(server, uri)).contents)
+        result = types.CallToolResult(content=[_content_block(item) for item in contents])
         trace = CallTrace(server, "read_resource", "call_tool", {"uri": uri})
         final, _pages = await self._spool_if_large(trace, result)
-        return final, len(read.contents)
+        return final, len(contents)
 
     async def _get_prompt(self, args: dict[str, Any]) -> tuple[types.CallToolResult, int]:
         server = _required_str(args, "server")

@@ -5,6 +5,29 @@ All notable changes to this project. The format follows
 [Semantic Versioning](https://semver.org/). Details of each version are in
 [DESIGN.md](DESIGN.md).
 
+## [0.5.0] - 2026-12-22
+
+### Added
+- **Skills over MCP** (`io.modelcontextprotocol/skills`), for clients on MCP 2026-07-28: `skills/list`,
+  `skills/get` and `resources/read` serve one generated skill per server (`skill = false` turns one
+  off), your own skills from `skill_dirs`, and the skills upstream servers publish, from the on-disk
+  cache. `serve_skills = false` turns all of it off. Older clients get the same capabilities and tools
+  as before.
+- `list_servers` and `list_resources` show the skills a server publishes; `read_resource` reads every
+  skill file, for clients without native skills.
+- Events `skills_list`, `skill_get`, `skill_read`, `skills_indexed`; `upstream_start.reason = "skill"`.
+- New dependency: PyYAML (skill frontmatter must be passed on exactly).
+
+### Changed
+- Install from git: `mcp-switchboard-gateway` is not on PyPI yet. `install` now falls back to
+  `uvx --from git+https://github.com/Criptic/mcp-switchboard` instead of that unregistered name; re-run
+  it if your client entry contains `--from mcp-switchboard-gateway`.
+
+### Upgrade notes
+- Upstream skills appear once their server was started or indexed by this version
+  (`mcp-switchboard index --force`). A 0.4.0 gateway that shares the cache drops them when it writes
+  it, so restart running agent sessions after the upgrade.
+
 ## [0.4.0] - 2026-12-21
 
 First public release. Changes from an audit of 813 real tool calls:
@@ -30,7 +53,7 @@ First public release. Changes from an audit of 813 real tool calls:
 ### Changed
 - `describe_tools` leaves `outputSchema` out unless `with_output_schema=true`
   (`has_output_schema: true` says one exists). Pinned/activated tools keep it.
-- The PyPI distribution is named `mcp-switchboard-gateway`; the command, import package, state
+- The Python distribution is named `mcp-switchboard-gateway`; the command, import package, state
   directory and environment variables are unchanged.
 
 ### Fixed
@@ -79,4 +102,5 @@ Ideas adopted from other lazy MCP gateways.
   (instructions for T3 Code), with backups; `doctor`, `init`, `add`, `remove`, `index`, `tools`,
   `call`.
 
+[0.5.0]: https://github.com/Criptic/mcp-switchboard/releases/tag/v0.5.0
 [0.4.0]: https://github.com/Criptic/mcp-switchboard/releases/tag/v0.4.0

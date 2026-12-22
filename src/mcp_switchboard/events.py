@@ -543,6 +543,25 @@ def format_event(event: Mapping[str, Any]) -> str:
             detail = f"{server} started again"
         case "elicitation":
             detail = f"{server}.{event.get('tool')} -> {event.get('action')}"
+        case "skills_list":
+            sources = event.get("sources") or {}
+            detail = f"{event.get('skill_count')}/{event.get('total')} skills page {event.get('page')}"
+            if sources:
+                detail += " (" + ", ".join(f"{k} {v}" for k, v in sorted(sources.items())) + ")"
+        case "skill_get" | "skill_read":
+            detail = f"{event.get('uri')}"
+            if server:
+                detail = f"{server} {detail}"
+            if event.get("cold_start"):
+                detail += " (cold start)"
+            if event.get("live"):
+                detail += " (live)"
+            if event.get("is_error"):
+                detail += f" ERROR {event.get('error') or ''}".rstrip()
+            elif event.get("bytes") is not None:
+                detail += f" {event.get('bytes')} bytes {_seconds(event.get('duration_ms'))}"
+        case "skills_indexed":
+            detail = f"{server} {event.get('skill_count')} skills: {', '.join(event.get('skills') or [])}"
         case "gateway_stop":
             detail = f"after {event.get('uptime_s')}s, {event.get('calls')} calls"
             if event.get("reason"):
